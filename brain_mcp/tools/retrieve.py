@@ -41,15 +41,17 @@ def _rrf_merge(
     return sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
 
+def _find_sources(db: BrainDB, file_paths: list[str]) -> list[sqlite3.Row]:
+    """The notes the caller means; a bare filename is enough."""
+    notes = [db.get_note_by_path(fp) or db.get_note_by_title(Path(fp).stem) for fp in file_paths]
+    return [note for note in notes if note is not None]
+
+
 def _graph_neighbors(
-    db: BrainDB, file_paths: list[str], depth: int,
+    db: BrainDB, sources: list[sqlite3.Row], depth: int,
 ) -> dict[int, dict]:
     scored: dict[int, dict] = {}
-    for fp in file_paths:
-        stem = Path(fp).stem
-        note = db.get_note_by_path(fp) or db.get_note_by_title(stem)
-        if note is None:
-            continue
+    for note in sources:
         neighbor_ids = list(db.get_neighbor_ids(note["id"], depth=depth))[:MAX_BFS_NEIGHBORS]
         neighbors = db.get_notes_by_ids(neighbor_ids)
         for neighbor in neighbors:
@@ -136,8 +138,9 @@ def handle_brain_retrieve(
     graph_scored: dict[int, dict] = {}
     source_paths: set[str] = set()
     if file_paths:
-        source_paths = set(file_paths)
-        graph_scored = _graph_neighbors(db, file_paths, depth)
+        sources = _find_sources(db, file_paths)
+        source_paths = {note["path"] for note in sources}
+        graph_scored = _graph_neighbors(db, sources, depth)
 
     semantic_scored: dict[int, dict] = {}
     if query:

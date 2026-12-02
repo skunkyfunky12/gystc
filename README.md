@@ -14,8 +14,9 @@ Supersedes: [[02 Projects/Old plan]]
 
 From then on `brain_retrieve` puts the new note right before the old one and marks the old one with
 `superseded_by`. The old file is not edited. `contradicts` works the same way, shows on both notes
-and leaves the order alone. You can also type such a line yourself. When a new note's title is close
-to an older one, `brain_store` names the older note as a reminder.
+and leaves the order alone. You can also type such a line into the file yourself. In text passed to
+`brain_store` it becomes a quote and counts for nothing, because that text may come from anywhere.
+When a new note's title is close to an older one, `brain_store` names the older note as a reminder.
 
 ## Measure the search
 

@@ -15,8 +15,8 @@ from brain_mcp.indexer.scanner import REGION_TAG_TO_IDX, compute_content_hash
 from brain_mcp.indexer.vector_store import VectorStore
 from brain_mcp.storage.database import BrainDB
 from brain_mcp.storage.relations import (
-    KINDS, SUPERSEDES, format_relations, load_relations, note_key, parse_relations, resolve_note,
-    strip_relations,
+    MAX_RELATIONS, SUPERSEDES, format_relations, link_key, load_relations, parse_relations,
+    resolve_note, resolve_target, take_relations,
 )
 from brain_mcp.tools.classifier import classify_region
 from brain_mcp.tools.recent import REGION_NAMES, resolve_region_idx
@@ -32,7 +32,6 @@ MAX_CONTENT_SIZE = 1024 * 1024  # 1MB
 MAX_TITLE_LEN = 200
 MAX_TAGS = 20
 MAX_TAG_LEN = 100
-MAX_RELATIONS = 20
 
 IDX_TO_SLUG = {idx: slug for slug, idx in REGION_TAG_TO_IDX.items()}
 REGION_NAME_TO_SLUG = {REGION_NAMES[idx]: slug for idx, slug in IDX_TO_SLUG.items()}
@@ -52,17 +51,20 @@ _WINDOWS_DEVICE_NAMES = frozenset(
 
 def _strip_brain_tags(content: str) -> str:
     """Remove every ``#brain/<slug>`` tag, the blank lines leading up to it and
-    one line break after it.
+    one line break after it. Where a tag stood on a line of its own, one blank
+    line keeps the text before and after it apart.
 
-    The single pattern this replaces (``\\n*#brain/...``) rescanned each run of
-    newlines from every position inside it: quadratic, and brain_store accepts
-    1 MB. Stripping the newlines before each match here is linear and removes
-    exactly the same characters.
+    A single pattern (``\\n*#brain/...``) would rescan each run of newlines from
+    every position inside it: quadratic, and brain_store accepts 1 MB.
     """
     parts: list[str] = []
     pos = 0
     for match in _BRAIN_TAG_RE.finditer(content):
-        parts.append(content[pos:match.start()].rstrip("\n"))
+        before = content[pos:match.start()]
+        kept = before.rstrip("\n")
+        parts.append(kept)
+        if kept and kept != before and match[0].endswith("\n") and match.end() < len(content):
+            parts.append("\n\n")
         pos = match.end()
     parts.append(content[pos:])
     return "".join(parts)
@@ -84,30 +86,45 @@ def sanitize_title(title: str) -> str:
 def _merge_relations(
     db: BrainDB,
     rel_path: str,
-    target: Path,
-    content: str,
+    existing: dict[str, list[str]],
     requested: dict[str, list[str] | None],
-) -> dict[str, list[str]]:
-    """Relations the stored note will declare. ``None`` keeps what the file and
-    the new content say, a list replaces it. ``ValueError`` on a bad target."""
-    existing = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
-    merged = parse_relations(f"{existing}\n{content}")
+) -> tuple[dict[str, list[str]], dict[str, list[str]], list[str]]:
+    """``(lines to write, paths they mean, warnings)``.
+
+    ``None`` keeps what the file says, a list replaces it. ``ValueError`` on an
+    impossible request; what the file already said only warns, an old mistake
+    must not block an edit."""
+    known = load_relations(db)
+    lines: dict[str, list[str]] = {}
+    named: dict[str, list[str]] = {}
+    warnings: list[str] = []
     for kind, names in requested.items():
+        limit = f"{kind}: at most {MAX_RELATIONS} notes"
         if names is None:
-            continue
-        if len(names) > MAX_RELATIONS:
-            raise ValueError(f"{kind}: at most {MAX_RELATIONS} notes")
-        paths = [resolve_note(db, name) for name in names]
-        if rel_path in paths:
-            raise ValueError(f"{kind}: the note cannot name itself")
-        if kind == SUPERSEDES:
-            known = load_relations(db)
-            for path in paths:
-                if known.supersedes(path, rel_path):
-                    raise ValueError(f"'{path}' already supersedes '{rel_path}'; "
-                                     "store it with supersedes=[] first")
-        merged[kind] = list(dict.fromkeys(note_key(path) for path in paths))
-    return merged
+            lines[kind] = existing[kind]
+            if len(existing[kind]) > MAX_RELATIONS:
+                warnings.append(f"{limit}, the rest is ignored")
+        elif len(names) > MAX_RELATIONS:
+            raise ValueError(limit)
+        else:
+            lines[kind] = list(dict.fromkeys(link_key(resolve_note(db, name)) for name in names))
+        named[kind] = []
+        for key in lines[kind][:MAX_RELATIONS]:
+            path = resolve_target(db, key)
+            if path is None:
+                problem = f"no single note matches '{key}'"
+            elif path == rel_path:
+                problem = "the note cannot name itself"
+            elif kind == SUPERSEDES and known.supersedes(path, rel_path):
+                problem = (f"'{path}' already supersedes '{rel_path}'; "
+                           "store it with supersedes=[] first")
+            else:
+                named[kind].append(path)
+                continue
+            if names is not None:
+                raise ValueError(f"{kind}: {problem}")
+            warnings.insert(0, f"{kind}: {problem}")
+    return lines, named, warnings
 
 
 def handle_brain_store(
@@ -169,13 +186,22 @@ def handle_brain_store(
         r_idx = classify_region(safe_title, content, path=rel_path)
 
     rel_path = target.relative_to(vault_root).as_posix()
+    is_new = not target.exists()
     try:
-        relations = _merge_relations(db, rel_path, target, content,
-                                     {"supersedes": supersedes, "contradicts": contradicts})
+        existing = parse_relations(
+            "" if is_new else target.read_text(encoding="utf-8", errors="replace"))
+        relations, named, warnings = _merge_relations(
+            db, rel_path, existing, {"supersedes": supersedes, "contradicts": contradicts})
     except (ValueError, OSError) as exc:
         return {"error": f"Nothing written. {exc}"}
 
-    content = strip_relations(_strip_brain_tags(content)).rstrip()
+    # Tags first: removing one can join two halves into a relation line.
+    content, quoted = take_relations(
+        _strip_brain_tags(content), {kind: existing[kind] + relations[kind] for kind in relations})
+    content = content.rstrip()
+    if quoted:
+        warnings.append(f"{len(quoted)} line(s) in the content were stored as quotes, e.g. "
+                        f"'{quoted[0][:200]}'. Only supersedes=[...] and contradicts=[...] count.")
     if any(relations.values()):
         content += f"\n\n{format_relations(relations)}"
     region_slug = REGION_NAME_TO_SLUG.get(REGION_NAMES[r_idx])
@@ -245,10 +271,12 @@ def handle_brain_store(
     if not persist:
         result["persisted_by"] = "primary"
 
-    named = {kind: [f"{key}.md" for key in relations[kind]] for kind in KINDS if relations[kind]}
-    result.update(named)
+    result.update({kind: paths for kind, paths in named.items() if paths})
+    if warnings:
+        result["relation_warnings"] = warnings
+    # Only for a new note: one stored again may itself be the older of the two.
     similar = similar_titles(db, rel_path, safe_title, content_hash,
-                             skip={path for paths in named.values() for path in paths})
+                             skip={path for paths in named.values() for path in paths}) if is_new else []
     if similar:
         result["similar_notes"] = similar
         result["hint"] = ("If this note makes one of similar_notes outdated, store it again with "

@@ -110,12 +110,25 @@ MIGRATIONS: list[str] = [
         source_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
         kind      TEXT NOT NULL,
         target    TEXT NOT NULL,
+        title     TEXT NOT NULL,
         PRIMARY KEY (source_id, kind, target)
     );
     CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title);
     """,
 ]
-_RELATIONS_VERSION = 5
+
+
+def _read_relations(conn: sqlite3.Connection) -> None:
+    """Unchanged notes are never upserted again, so read their lines once."""
+    for note in conn.execute(
+        "SELECT id, content FROM notes WHERE content LIKE '%Supersedes: [[%' "
+        "OR content LIKE '%Contradicts: [[%'"
+    ).fetchall():
+        sync_relations(conn, note[0], note[1])
+
+
+# Runs inside the migration's transaction, after its SQL.
+_DATA_STEPS = {5: _read_relations}
 
 DEFAULT_REGIONS = [
     (0, "Praefrontaler Cortex", "#3498DB", "Architecture, decisions, planning", "[0.0, 110.0, -145.0]"),
@@ -157,6 +170,8 @@ def _apply_migration(conn: sqlite3.Connection, version: int, sql: str) -> None:
             if m and _column_exists(conn, m.group(1), m.group(2)):
                 continue  # column already added by a crashed earlier run
             conn.execute(stmt)
+        if version in _DATA_STEPS:
+            _DATA_STEPS[version](conn)
         now = datetime.now(UTC).isoformat()
         conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (?, ?)", (version, now))
         conn.execute("COMMIT")
@@ -187,14 +202,6 @@ def run_migrations(conn: sqlite3.Connection) -> None:
                     raise
     finally:
         conn.isolation_level = prev_isolation
-    if current < _RELATIONS_VERSION:
-        # Unchanged notes are never upserted again, so read their lines once.
-        for note in conn.execute(
-            "SELECT id, content FROM notes WHERE content LIKE '%Supersedes: [[%' "
-            "OR content LIKE '%Contradicts: [[%'"
-        ).fetchall():
-            sync_relations(conn, note[0], note[1])
-        conn.commit()
     existing = conn.execute("SELECT COUNT(*) FROM regions").fetchone()[0]
     if existing == 0:
         conn.executemany(
