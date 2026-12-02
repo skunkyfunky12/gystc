@@ -92,6 +92,7 @@ a = Analysis(
         'brain_mcp.indexer.bundled_model',
         'brain_mcp.indexer.chunker',
         'brain_mcp.indexer.scanner',
+        'brain_mcp.indexer.consistency',
         'brain_mcp.indexer.pipeline',
         'brain_mcp.tools.retrieve',
         'brain_mcp.tools.recent',

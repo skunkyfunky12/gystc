@@ -195,9 +195,14 @@ def test_promotion_reloads_on_disk_index_not_stale_snapshot(tmp_path, monkeypatc
     embedder = StubEmbedder(ready=True)
     state = _make_state(tmp_path, embedder=embedder, is_writer=False, with_vault=False)
 
-    # The previous writer left 2 vectors on disk ...
+    # The previous writer left 2 vectors (and their notes) on disk ...
     disk_store = VectorStore(dimension=384)
-    disk_store.add(embedder.embed(["one", "two"]))
+    for faiss_idx in disk_store.add(embedder.embed(["one", "two"])):
+        state.db.upsert_note(
+            path=f"{faiss_idx}.md", title=str(faiss_idx), content="body", content_hash="h",
+            region_idx=3, tags=[], word_count=1,
+            created_at="2026-01-01", modified_at="2026-01-01", faiss_idx=faiss_idx,
+        )
     disk_store.save(state.config.index_path)
     # ... while this reader's in-memory snapshot is stale (1 junk vector).
     state.vectors.add(embedder.embed(["stale"]))

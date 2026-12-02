@@ -2,6 +2,7 @@
 """Shared indexing pipeline used by server startup and CLI."""
 from __future__ import annotations
 
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -27,7 +28,10 @@ def index_vault(
     Returns the number of newly embedded notes.
     """
     notes = scan_vault(vault_path, folder_to_region, exclude_dirs=exclude_dirs)
-    title_to_id: dict[str, int] = {}
+    # Notes are identified by path. A title is only a name: two notes in
+    # different folders may share one, and keying by title made them overwrite
+    # each other's chunks on every reconcile, leaking the vectors each time.
+    path_to_id: dict[str, int] = {}
     to_embed: list[tuple[int, str]] = []
 
     # Prune notes that vanished from the scan (deleted on disk OR moved into a
@@ -83,7 +87,7 @@ def index_vault(
             if existing_hash == note["content_hash"]:
                 row = db.get_note_by_path(note["path"])
                 if row:
-                    title_to_id[note["title"]] = row["id"]
+                    path_to_id[note["path"]] = row["id"]
                     if row["faiss_idx"] is None:
                         to_embed.append((row["id"], note["content"]))
                 continue
@@ -104,7 +108,7 @@ def index_vault(
             old = db.clear_faiss_idx(note_id)
             if old is not None:
                 vectors.remove([old])
-        title_to_id[note["title"]] = note_id
+        path_to_id[note["path"]] = note_id
         to_embed.append((note_id, note["content"]))
 
     if to_embed:
@@ -129,9 +133,13 @@ def index_vault(
 
     # Build edges from backlinks (batched: one commit for the whole set -- the
     # per-edge commit was one WAL fsync PER BACKLINK on every writer startup).
+    # A [[link]] names a title; if several notes share it, the last one scanned
+    # is the target.
+    title_to_id = {note["title"]: path_to_id[note["path"]]
+                   for note in notes if note["path"] in path_to_id}
     edge_rows: list[tuple[int, int, str]] = []
     for note in notes:
-        src_id = title_to_id.get(note["title"])
+        src_id = path_to_id.get(note["path"])
         if src_id is None:
             continue
         for bl_title in note.get("backlink_titles", []):
@@ -141,61 +149,46 @@ def index_vault(
     db.upsert_edges(edge_rows)
 
     # --- Chunking phase ---
-    chunks_to_embed: list[tuple[int, int, str]] = []  # (note_id, chunk_idx, content)
+    stale_vectors: list[int] = []
     for note in notes:
-        note_id = title_to_id.get(note["title"])
+        note_id = path_to_id.get(note["path"])
         if note_id is None:
-            row = db.get_note_by_path(note["path"])
-            if row:
-                note_id = row["id"]
-            else:
-                continue
-
+            continue
         chunks = split_into_chunks(note["content"], note["title"])
         if not chunks:
-            old_chunk_faiss = db.delete_chunks_for_note(note_id)
-            # On force the store was reset() -> these stale ids are either gone
-            # or now belong to freshly-added note vectors; removing them would
-            # silently delete a real note's vector. reset() already cleared them.
-            if old_chunk_faiss and not force:
-                vectors.remove(old_chunk_faiss)
+            stale_vectors += db.delete_chunks_for_note(note_id)
             continue
+        existing = [c["content_hash"] for c in db.get_chunks_for_note(note_id)]
+        if existing != [c["content_hash"] for c in chunks]:
+            stale_vectors += db.replace_chunks(note_id, chunks)
+    # Safe on force too: the stamps were cleared together with the store, so
+    # nothing stale can name an id that now belongs to a fresh vector.
+    vectors.remove(stale_vectors)
 
-        existing = db.get_chunks_for_note(note_id)
-        existing_hashes = {c["chunk_idx"]: c["content_hash"] for c in existing}
-        needs_update = force or len(chunks) != len(existing) or any(
-            c["chunk_idx"] not in existing_hashes
-            or existing_hashes[c["chunk_idx"]] != c["content_hash"]
-            for c in chunks
-        )
-        if not needs_update:
-            if all(c["faiss_idx"] is not None for c in existing):
-                continue
-
-        old_chunk_faiss = db.replace_chunks(note_id, chunks)
-        # See note above: never feed stale chunk ids back into remove() on force,
-        # or they collide with freshly-assigned note-vector ids (silent loss).
-        if old_chunk_faiss and not force:
-            vectors.remove(old_chunk_faiss)
-        for chunk in chunks:
-            chunks_to_embed.append((note_id, chunk["chunk_idx"], chunk["content"]))
-
-    if chunks_to_embed:
-        t0 = time.time()
-        texts = [t for _, _, t in chunks_to_embed]
-        try:
-            vecs = embedder.embed(texts)
-            faiss_ids = vectors.add(vecs)
-            db.set_chunk_faiss_indices(
-                [(note_id, chunk_idx, fid)
-                 for (note_id, chunk_idx, _), fid in zip(chunks_to_embed, faiss_ids)]
-            )
-            elapsed = time.time() - t0
-            print(f"Chunked {len(chunks_to_embed)} sections in {elapsed:.1f}s.", file=sys.stderr)
-        except Exception as exc:
-            print(f"Chunk embedding error: {exc}", file=sys.stderr)
+    t0 = time.time()
+    try:
+        embedded = _embed_chunks(db, vectors, embedder, db.get_unembedded_chunks())
+        if embedded:
+            print(f"Embedded {embedded} chunks in {time.time() - t0:.1f}s.", file=sys.stderr)
+    except Exception as exc:
+        # The rows keep faiss_idx NULL, so the next run picks them up.
+        print(f"Chunk embedding error: {exc}", file=sys.stderr)
 
     return len(to_embed)
+
+
+def _embed_chunks(
+    db: BrainDB,
+    vectors: VectorStore,
+    embedder: EmbeddingBackend,
+    rows: list[sqlite3.Row],
+) -> int:
+    """Embed and stamp chunk rows; returns how many."""
+    if not rows:
+        return 0
+    faiss_ids = vectors.add(embedder.embed([r["content"] for r in rows]))
+    vectors.remove(db.stamp_chunks([(r["id"], fid) for r, fid in zip(rows, faiss_ids)]))
+    return len(rows)
 
 
 def reindex_note_chunks(
@@ -213,15 +206,7 @@ def reindex_note_chunks(
     """
     chunks = split_into_chunks(content, title)
     if not chunks:
-        old = db.delete_chunks_for_note(note_id)
-        if old:
-            vectors.remove(old)
+        vectors.remove(db.delete_chunks_for_note(note_id))
         return
-    old = db.replace_chunks(note_id, chunks)
-    if old:
-        vectors.remove(old)
-    vecs = embedder.embed([c["content"] for c in chunks])
-    faiss_ids = vectors.add(vecs)
-    db.set_chunk_faiss_indices(
-        [(note_id, chunk["chunk_idx"], fid) for chunk, fid in zip(chunks, faiss_ids)]
-    )
+    vectors.remove(db.replace_chunks(note_id, chunks))
+    _embed_chunks(db, vectors, embedder, db.get_unembedded_chunks(note_id))

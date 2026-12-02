@@ -35,6 +35,7 @@ def cmd_index(args):
     from brain_mcp.storage.file_lock import WriterLock
     from brain_mcp.indexer.vector_store import VectorStore
     from brain_mcp.indexer.embedder import SentenceTransformerBackend
+    from brain_mcp.indexer.consistency import heal_index
     from brain_mcp.indexer.pipeline import index_vault
 
     config = load_config()
@@ -70,14 +71,7 @@ def cmd_index(args):
             vectors = VectorStore(dimension=embedder.dimension)
         else:
             vectors = VectorStore.load(config.index_path, dimension=embedder.dimension)
-            if vectors.corrupted_on_load:
-                # The corrupt file is gone. Without clearing, the reconcile
-                # skips every row (faiss_idx not NULL) and new ids collide
-                # with the stale ones -> wrong search results.
-                print("WARNING: index.faiss was corrupt and has been deleted; "
-                      "clearing stale faiss_idx so this run re-embeds everything.",
-                      file=sys.stderr)
-                db.clear_all_faiss_idx()
+            heal_index(db, vectors)
 
         print(f"Scanning vault: {config.vault_path}", file=sys.stderr)
         count = index_vault(db, vectors, embedder, config.vault_path,
@@ -373,6 +367,7 @@ def cmd_config(args):
             from brain_mcp.storage.file_lock import WriterLock
             from brain_mcp.indexer.vector_store import VectorStore
             from brain_mcp.indexer.embedder import SentenceTransformerBackend
+            from brain_mcp.indexer.consistency import heal_index
             from brain_mcp.indexer.pipeline import index_vault
             import time
 
@@ -388,8 +383,7 @@ def cmd_config(args):
                 db = BrainDB(config.db_path)
                 embedder = _EmbedFailureTracker(SentenceTransformerBackend(config.model_name))
                 vectors = VectorStore.load(config.index_path, dimension=embedder.dimension)
-                if vectors.corrupted_on_load:
-                    db.clear_all_faiss_idx()
+                heal_index(db, vectors)
                 t0 = time.time()
                 count = index_vault(db, vectors, embedder, config.vault_path,
                                     config.folder_to_region, exclude_dirs=config.exclude_dirs)

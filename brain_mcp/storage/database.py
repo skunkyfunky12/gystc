@@ -6,11 +6,14 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from brain_mcp.storage.migrations import run_migrations
 
 _WORD_RE = re.compile(r"\w+")
+# Bound parameters per statement; SQLite builds older than 3.32 stop at 999.
+_SQL_BATCH = 900
 
 # Copies a pruned note's version history into the tombstone table BEFORE the
 # ON DELETE CASCADE destroys it (archive via curation must never wipe
@@ -260,6 +263,34 @@ class BrainDB:
             )
             self._conn.commit()
         return previous
+
+    def get_faiss_stamps(self) -> list[int]:
+        """Every faiss_idx in use, one entry per row (notes + chunks)."""
+        with self._lock:
+            return [r[0] for r in self._conn.execute(
+                """SELECT faiss_idx FROM notes WHERE faiss_idx IS NOT NULL
+                   UNION ALL
+                   SELECT faiss_idx FROM chunks WHERE faiss_idx IS NOT NULL"""
+            ).fetchall()]
+
+    def clear_faiss_stamps(self, faiss_ids: Iterable[int]) -> int:
+        """NULL the stamp of every row carrying one of *faiss_ids* (the reconcile
+        embeds those rows again). Returns the number of rows cleared."""
+        ids = sorted(faiss_ids)
+        cleared = 0
+        with self._lock:
+            for start in range(0, len(ids), _SQL_BATCH):
+                batch = tuple(ids[start:start + _SQL_BATCH])
+                marks = ",".join("?" for _ in batch)
+                cleared += self._conn.execute(
+                    "UPDATE notes SET faiss_idx=NULL, embedded_at=NULL "
+                    f"WHERE faiss_idx IN ({marks})", batch).rowcount
+                cleared += self._conn.execute(
+                    f"UPDATE chunks SET faiss_idx=NULL WHERE faiss_idx IN ({marks})", batch
+                ).rowcount
+            if ids:
+                self._conn.commit()
+        return cleared
 
     def has_faiss_stamps(self) -> bool:
         """True if any note or chunk row still carries a faiss_idx stamp."""
@@ -591,17 +622,41 @@ class BrainDB:
             )
             self._conn.commit()
 
-    def set_chunk_faiss_indices(self, items: list[tuple[int, int, int]]) -> None:
-        """Batch variant of :meth:`set_chunk_faiss_idx`
-        (``(note_id, chunk_idx, faiss_idx)``): one commit per batch, not per chunk."""
-        if not items:
-            return
+    def get_unembedded_chunks(self, note_id: int | None = None) -> list[sqlite3.Row]:
+        """Chunks without a vector, of one note or of the whole vault."""
         with self._lock:
-            self._conn.executemany(
-                "UPDATE chunks SET faiss_idx=? WHERE note_id=? AND chunk_idx=?",
-                [(fid, note_id, chunk_idx) for note_id, chunk_idx, fid in items],
-            )
+            return self._conn.execute(
+                """SELECT id, content FROM chunks
+                   WHERE faiss_idx IS NULL AND (? IS NULL OR note_id = ?)
+                   ORDER BY id""",
+                (note_id, note_id),
+            ).fetchall()
+
+    def stamp_chunks(self, items: list[tuple[int, int]]) -> list[int]:
+        """Stamp ``(chunk row id, faiss_idx)`` pairs in one commit.
+
+        Returns the vector ids nothing points to afterwards; callers must
+        ``vectors.remove()`` them. Embedding takes a while, so a row can have
+        been stamped by someone else meanwhile (the displaced id is returned) or
+        replaced because its note was edited (the new id itself is returned:
+        row ids are never reused, so the old text's vector cannot end up on the
+        new text)."""
+        orphans: list[int] = []
+        with self._lock:
+            for chunk_id, faiss_idx in items:
+                row = self._conn.execute(
+                    "SELECT faiss_idx FROM chunks WHERE id=?", (chunk_id,)
+                ).fetchone()
+                if row is None:
+                    orphans.append(faiss_idx)
+                    continue
+                if row["faiss_idx"] is not None and row["faiss_idx"] != faiss_idx:
+                    orphans.append(row["faiss_idx"])
+                self._conn.execute(
+                    "UPDATE chunks SET faiss_idx=? WHERE id=?", (faiss_idx, chunk_id)
+                )
             self._conn.commit()
+        return orphans
 
     def get_chunks_for_note(self, note_id: int) -> list[sqlite3.Row]:
         with self._lock:
