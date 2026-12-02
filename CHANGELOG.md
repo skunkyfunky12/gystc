@@ -1,5 +1,37 @@
 # Changelog
 
+## v1.4.6 - search finds plain-language questions, the index heals itself (2026-12-02)
+
+### Fixed
+- **Two notes with the same title overwrote each other's search chunks.** Notes were identified
+  by title while indexing, so a title used in two folders made the two notes replace each other's
+  chunks on every reconcile and leak the old vectors each time. On one real vault 11,594 of
+  20,341 vectors belonged to no note any more. Notes are now identified by path (#15).
+- **The index repairs itself on every writer start.** `heal_index` drops vectors no row points
+  to, clears stamps whose vector is missing, and distrusts a vector claimed by two rows. The
+  first start after the upgrade embeds the chunks that had been lost; no full rebuild (#15).
+- **Keyword search required every word of the query**, so a normal sentence often had no keyword
+  hit at all. Notes containing every word still come first; notes containing some of them now
+  follow (#15).
+- The dashboard reindex ignored `exclude_dirs` (#15).
+- The daemon rewrote the whole index every minute even when nothing had changed (#15).
+
+### Added
+- **`python -m brain_mcp eval`** measures the search against your own questions and fails when a
+  change loses more notes than it finds. See the README (#15).
+
+### Security
+- Path guard for CLI inputs, linear-time tag stripping in `brain_store` (a 1 MB input could stall
+  the daemon for minutes), dashboard CSP without script `'unsafe-inline'`, and CI that installs
+  only from `uv.lock` with SHA-pinned actions (#11).
+
+### Known behaviour
+- A question the vault knows nothing about usually returns a full page of weak matches.
+
+### Also
+- Typed locks and explicit fire-and-forget calls, no runtime change (#14). Dependency bumps:
+  certifi 2026.10.19 (#12), filelock 4.2.1 (#13).
+
 ## v1.4.5 - the setup wizard no longer trusts an unowned PyPI name (2026-09-23)
 
 ### Security

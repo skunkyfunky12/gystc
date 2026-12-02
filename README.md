@@ -4,6 +4,24 @@ Get Your Shit Together, Claude — persistent long-term memory via MCP.
 
 See `INSTALL.html` for the full installation guide.
 
+## Measure the search
+
+Write down questions you would really ask, with the note each one should find, and put the file
+into `~/.gystc/eval` (real questions name real projects, so keep it out of any repository):
+
+```json
+[{"q": "Why did we move the backups?", "expect": ["backup-move"]}]
+```
+
+```
+python -m brain_mcp eval questions.json --save before.json
+python -m brain_mcp eval questions.json --baseline before.json
+```
+
+`expect` is a part of the note's path. The report shows how many expected notes came first, in the
+top 3, 5 and 10, and the mean reciprocal rank. With `--baseline` it lists every question that
+changed and exits with 1 if more notes were lost than found.
+
 ## Windows / SmartScreen
 
 The Windows release binary is unsigned, so SmartScreen will show "Windows protected your PC"
