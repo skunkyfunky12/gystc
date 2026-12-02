@@ -29,10 +29,12 @@ class VectorStore:
         self._index: faiss.Index = faiss.IndexIDMap2(base)
         self._lock = threading.RLock()
         self._next_id: int = 0
+        # Ids below this came from the index file (see loaded_ids()).
+        self._loaded_below: int = 0
+        self._dirty = False
         # Set by load() when an existing index file could not be read (it is
-        # deleted). Callers must then clear stale DB faiss_idx stamps: the
-        # pipeline only re-embeds rows with faiss_idx IS NULL, so without
-        # clearing nothing rebuilds and fresh ids collide with the stale ones.
+        # deleted). Writers run consistency.heal_index() after loading, which
+        # clears the stamps that now point nowhere.
         self.corrupted_on_load: bool = False
 
     # ------------------------------------------------------------------
@@ -45,6 +47,14 @@ class VectorStore:
             base = faiss.IndexFlatIP(self._dimension)
             self._index = faiss.IndexIDMap2(base)
             self._next_id = 0
+            self._loaded_below = 0
+            self._dirty = True
+
+    @property
+    def dirty(self) -> bool:
+        """True if something changed since the last :meth:`save` / :meth:`load`."""
+        with self._lock:
+            return self._dirty
 
     @property
     def size(self) -> int:
@@ -55,6 +65,16 @@ class VectorStore:
     @property
     def dimension(self) -> int:
         return self._dimension
+
+    def ids(self) -> set[int]:
+        """Ids of all vectors currently in the index."""
+        with self._lock:
+            return set(faiss.vector_to_array(self._index.id_map).tolist())
+
+    def loaded_ids(self) -> set[int]:
+        """Like :meth:`ids`, without the vectors added since :meth:`load`."""
+        with self._lock:
+            return {i for i in self.ids() if i < self._loaded_below}
 
     # ------------------------------------------------------------------
     # Core operations
@@ -73,6 +93,7 @@ class VectorStore:
             id_array = np.array(ids, dtype=np.int64)
             self._index.add_with_ids(vectors, id_array)
             self._next_id += len(vectors)
+            self._dirty = True
             return ids
 
     def remove(self, ids: list[int]) -> None:
@@ -85,6 +106,7 @@ class VectorStore:
         with self._lock:
             id_array = np.array(ids, dtype=np.int64)
             self._index.remove_ids(id_array)
+            self._dirty = True
 
     def reconstruct(self, faiss_idx: int) -> np.ndarray | None:
         """Return the stored (normalised) vector for a faiss id, or None if absent.
@@ -145,16 +167,26 @@ class VectorStore:
         tmp = path.with_suffix(".faiss.tmp")
         with self._lock:
             faiss.write_index(self._index, str(tmp))
-        os.replace(str(tmp), str(path))
+            # Cleared under the lock: a change that lands after the snapshot
+            # sets it again and is picked up by the next save.
+            self._dirty = False
+        try:
+            os.replace(str(tmp), str(path))
+        except OSError:
+            with self._lock:
+                self._dirty = True
+            raise
 
     @classmethod
-    def load(cls, path: Path | str, dimension: int = 384) -> VectorStore:
+    def load(cls, path: Path | str, dimension: int = 384,
+             delete_corrupt: bool = True) -> VectorStore:
         """Load an index from *path*, or return an empty store if the file
         does not exist or is corrupted.
 
         A corrupted file is deleted and flagged via ``corrupted_on_load`` --
-        the caller must clear stale DB faiss_idx stamps (see ``brain_mcp
-        index``), otherwise nothing re-embeds and ids collide."""
+        a writer must run ``consistency.heal_index`` before indexing, otherwise
+        nothing re-embeds and ids collide. Callers that only read pass
+        ``delete_corrupt=False`` and get the error instead."""
         store = cls(dimension=dimension)
         path = Path(path)
         if path.exists():
@@ -166,7 +198,10 @@ class VectorStore:
                 if store._index.ntotal > 0:
                     stored_ids = faiss.vector_to_array(store._index.id_map)
                     store._next_id = int(stored_ids.max()) + 1
+                    store._loaded_below = store._next_id
             except Exception as e:
+                if not delete_corrupt:
+                    raise
                 store.corrupted_on_load = True
                 print(
                     f"WARNING: FAISS index corrupted, deleting it: {e}. "

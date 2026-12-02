@@ -35,6 +35,7 @@ def cmd_index(args):
     from brain_mcp.storage.file_lock import WriterLock
     from brain_mcp.indexer.vector_store import VectorStore
     from brain_mcp.indexer.embedder import SentenceTransformerBackend
+    from brain_mcp.indexer.consistency import heal_index
     from brain_mcp.indexer.pipeline import index_vault
 
     config = load_config()
@@ -70,14 +71,7 @@ def cmd_index(args):
             vectors = VectorStore(dimension=embedder.dimension)
         else:
             vectors = VectorStore.load(config.index_path, dimension=embedder.dimension)
-            if vectors.corrupted_on_load:
-                # The corrupt file is gone. Without clearing, the reconcile
-                # skips every row (faiss_idx not NULL) and new ids collide
-                # with the stale ones -> wrong search results.
-                print("WARNING: index.faiss was corrupt and has been deleted; "
-                      "clearing stale faiss_idx so this run re-embeds everything.",
-                      file=sys.stderr)
-                db.clear_all_faiss_idx()
+            heal_index(db, vectors)
 
         print(f"Scanning vault: {config.vault_path}", file=sys.stderr)
         count = index_vault(db, vectors, embedder, config.vault_path,
@@ -107,6 +101,88 @@ def cmd_index(args):
         if db is not None:
             db.close()
         lock.release()
+
+
+def _measure_search(config, questions) -> dict:
+    """Ask the questions against the current index, which is only read.
+
+    Raises ``RuntimeError`` if the result would not describe what users get."""
+    from brain_mcp.evaluate import HIT_LEVELS, evaluate
+    from brain_mcp.indexer.embedder import SentenceTransformerBackend
+    from brain_mcp.indexer.reranker import CrossEncoderReRanker
+    from brain_mcp.indexer.vector_store import VectorStore, read_index_stats
+    from brain_mcp.storage.database import BrainDB
+    from brain_mcp.tools.retrieve import handle_brain_retrieve
+
+    stats = read_index_stats(config.index_path)
+    if stats is None or not config.db_path.exists():
+        raise RuntimeError(f"no readable index in {config.data_dir}. "
+                           "Run `python -m brain_mcp index` first.")
+    # A live daemon may be replacing the file right now: never delete it.
+    vectors = VectorStore.load(config.index_path, dimension=stats[1], delete_corrupt=False)
+
+    reranker = None
+    if config.reranker == "cross-encoder":
+        reranker = CrossEncoderReRanker()
+        reranker.start_loading()
+        if not reranker.wait_ready(timeout=120):
+            raise RuntimeError("the configured reranker did not load")
+
+    db = BrainDB(config.db_path)
+    try:
+        embedder = SentenceTransformerBackend(config.model_name)
+        report = evaluate(
+            questions,
+            search=lambda q: handle_brain_retrieve(db, vectors, embedder, query=q,
+                                                   limit=max(HIT_LEVELS), reranker=reranker),
+            indexed_paths=db.get_all_note_paths(),
+        )
+    finally:
+        db.close()
+    return report
+
+
+def _print_report(report: dict, diff: dict) -> None:
+    from brain_mcp.evaluate import HIT_LEVELS
+
+    summary = report["summary"]
+    hits = "  ".join(f"hit@{k} {summary[f'hit@{k}']}/{summary['questions']}" for k in HIT_LEVELS)
+    print(f"{hits}  MRR {summary['mrr']:.3f}")
+    for query in report["not_indexed"]:
+        print(f"  not indexed, left out: {query}")
+    for kind, queries in diff.items():
+        for query in queries:
+            print(f"  {kind}: {query}")
+
+
+def cmd_eval(args):
+    """Measure the search against a question file in ``<data dir>/eval``."""
+    import json
+    from brain_mcp.config import load_config
+    from brain_mcp.evaluate import compare, load_questions
+    from brain_mcp.pathguard import resolve_within
+
+    config = load_config()
+    folder = config.data_dir / "eval"
+    try:
+        questions = load_questions(resolve_within(args.questions, folder))
+        baseline = (json.loads(resolve_within(args.baseline, folder).read_text(encoding="utf-8"))
+                    if args.baseline else None)
+        save_to = resolve_within(args.save, folder) if args.save else None
+        report = _measure_search(config, questions)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if save_to is not None:
+        save_to.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    diff = compare(baseline, report) if baseline is not None else {"lost": [], "found": []}
+    _print_report(report, diff)
+    if not report["ranks"]:
+        print("ERROR: none of the expected notes is in the index.", file=sys.stderr)
+        sys.exit(1)
+    if len(diff["lost"]) > len(diff["found"]):
+        sys.exit(1)
 
 
 def cmd_serve(args):
@@ -316,6 +392,7 @@ def cmd_config(args):
             from brain_mcp.storage.file_lock import WriterLock
             from brain_mcp.indexer.vector_store import VectorStore
             from brain_mcp.indexer.embedder import SentenceTransformerBackend
+            from brain_mcp.indexer.consistency import heal_index
             from brain_mcp.indexer.pipeline import index_vault
             import time
 
@@ -331,8 +408,7 @@ def cmd_config(args):
                 db = BrainDB(config.db_path)
                 embedder = _EmbedFailureTracker(SentenceTransformerBackend(config.model_name))
                 vectors = VectorStore.load(config.index_path, dimension=embedder.dimension)
-                if vectors.corrupted_on_load:
-                    db.clear_all_faiss_idx()
+                heal_index(db, vectors)
                 t0 = time.time()
                 count = index_vault(db, vectors, embedder, config.vault_path,
                                     config.folder_to_region, exclude_dirs=config.exclude_dirs)
@@ -369,6 +445,13 @@ def main():
     index_p.add_argument("--vault", type=str, help="Vault directory path")
     index_p.add_argument("--force", action="store_true", help="Re-embed all notes")
 
+    eval_p = sub.add_parser("eval", help="Measure search quality against a question file")
+    eval_p.add_argument("questions", help='File in <data dir>/eval: '
+                        '[{"q": "...", "expect": ["path fragment"]}]')
+    eval_p.add_argument("--save", help="Write the report to this file in the same folder")
+    eval_p.add_argument("--baseline",
+                        help="Earlier report; exit 1 if more notes were lost than found")
+
     config_p = sub.add_parser("config", help="Manage configuration")
     config_p.add_argument("config_action", choices=["init", "show", "set", "reset"],
                           help="init | show | set | reset")
@@ -386,6 +469,8 @@ def main():
     args = parser.parse_args()
     if args.command == "index":
         cmd_index(args)
+    elif args.command == "eval":
+        cmd_eval(args)
     elif args.command == "config":
         cmd_config(args)
     elif args.command == "daemon":

@@ -367,6 +367,20 @@ def test_reindex_clears_stale_stamps_when_index_lost(web_server, stub_heavy_inde
         db.close()
 
 
+def test_reindex_respects_exclude_dirs(web_server, stub_heavy_indexing, monkeypatch):
+    """The dashboard button was the only writer that ignored exclude_dirs, so one
+    click pulled the archive into the index."""
+    import brain_mcp.indexer.pipeline as pipe_mod
+    config_file = web_server["data_dir"] / "config.json"
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+    config_file.write_text(json.dumps({**config, "exclude_dirs": ["Archive"]}), encoding="utf-8")
+    seen = {}
+    monkeypatch.setattr(pipe_mod, "index_vault", lambda *a, **k: seen.update(k) or 0)
+    code, data = _post(web_server["port"], "/api/reindex", headers=web_server["auth"])
+    assert code == 200, data
+    assert seen["exclude_dirs"] == ["Archive"]
+
+
 # ----------------------------------------- ox-alpha review 2026-08-23, finding 4
 # /api/stats hardcoded dimension=384 while VectorStore.load() DELETES an index
 # whose dimension does not match. With a non-384 model configured, merely
@@ -725,7 +739,7 @@ def test_reindex_rebuilds_into_the_store_search_answers_from(
 
     monkeypatch.setattr(emb_mod, "SentenceTransformerBackend", _FakeBackend)
 
-    def _fake_index(db, vectors, embedder, vault, mapping):
+    def _fake_index(db, vectors, embedder, vault, mapping, exclude_dirs=None):
         vectors.add(np.ones((2, 384), dtype=np.float32))
         return 2
 

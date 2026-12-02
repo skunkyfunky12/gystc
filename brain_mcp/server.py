@@ -13,6 +13,7 @@ from typing import Literal
 from mcp.server.fastmcp import FastMCP
 from brain_mcp.config import BrainConfig, load_config
 from brain_mcp.indexer.embedder import SentenceTransformerBackend
+from brain_mcp.indexer.consistency import heal_index
 from brain_mcp.indexer.pipeline import index_vault, reindex_note_chunks
 from brain_mcp.indexer.reindex_queue import ReindexWorker
 from brain_mcp.indexer.scanner import parse_note_file
@@ -250,7 +251,11 @@ def _periodic_faiss_save(state: BrainState) -> None:
             if not state.is_writer:
                 continue
         try:
-            if state.vectors.size > 0:
+            # A missing file is written again even if nothing changed: another
+            # process deletes it when it cannot read it (VectorStore.load).
+            if state.vectors.size > 0 and (
+                state.vectors.dirty or not state.config.index_path.exists()
+            ):
                 state.vectors.save(state.config.index_path)
         except Exception as exc:
             print(f"WARNING: Periodic FAISS save failed: {exc}", file=sys.stderr)
@@ -290,19 +295,8 @@ def _start_indexing(state: BrainState) -> None:
     with state._shutdown_lock:
         if state._shut_done:
             return
-    # Index/DB consistency gate (writer-only funnel for startup AND promotion):
-    # an empty store while rows still carry faiss_idx stamps means the on-disk
-    # index was corrupt (load() deleted it) or never saved before a crash. The
-    # reconcile only re-embeds faiss_idx IS NULL rows, so without clearing,
-    # those notes never rebuild and fresh ids collide with the stale stamps
-    # (wrongly-mapped search results, wrong-vector removal on edit).
-    if state.vectors.corrupted_on_load or (
-        state.vectors.size == 0 and state.db.has_faiss_stamps()
-    ):
-        print("WARNING: index.faiss corrupt/lost but rows carry faiss_idx stamps; "
-              "clearing them so the reconcile re-embeds everything.", file=sys.stderr)
-        state.db.clear_all_faiss_idx()
-        state.vectors.corrupted_on_load = False
+    # Writer-only funnel for startup AND promotion, before anything is indexed.
+    heal_index(state.db, state.vectors)
     vault_exists = state.config.vault_path is not None and state.config.vault_path.is_dir()
     if vault_exists and state.config.auto_index:
         # Watcher BEFORE the reconcile scan: changes landing mid-scan are queued

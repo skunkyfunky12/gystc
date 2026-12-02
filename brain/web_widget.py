@@ -288,6 +288,7 @@ def _make_web_handler(directory: Path, token: str):
                 from brain_mcp.storage.file_lock import WriterLock
                 from brain_mcp.indexer.vector_store import VectorStore
                 from brain_mcp.indexer.embedder import SentenceTransformerBackend
+                from brain_mcp.indexer.consistency import heal_index
                 from brain_mcp.indexer.pipeline import index_vault
                 import time
 
@@ -322,18 +323,11 @@ def _make_web_handler(directory: Path, token: str):
                         else:
                             embedder = SentenceTransformerBackend(config.model_name)
                             vectors = VectorStore.load(config.index_path, dimension=embedder.dimension)
-                        # Same consistency gate as the MCP writer paths: stamps
-                        # without vectors (corrupt index deleted by load(), or a
-                        # writer crash before the first save) block re-embedding
-                        # and make fresh ids collide with the stale ones.
-                        if vectors.corrupted_on_load or (
-                            vectors.size == 0 and db.has_faiss_stamps()
-                        ):
-                            print("reindex: index.faiss corrupt/lost; clearing stale "
-                                  "faiss_idx stamps for a true rebuild", file=sys.stderr)
-                            db.clear_all_faiss_idx()
+                        heal_index(db, vectors)
                         t0 = time.time()
-                        count = index_vault(db, vectors, embedder, config.vault_path, config.folder_to_region)
+                        count = index_vault(db, vectors, embedder, config.vault_path,
+                                            config.folder_to_region,
+                                            exclude_dirs=config.exclude_dirs)
                         vectors.save(config.index_path)
                         elapsed = round(time.time() - t0, 1)
                         self._json_response(200, {"indexed": count, "elapsed": elapsed})
