@@ -14,8 +14,13 @@ from brain_mcp.indexer.pipeline import reindex_note_chunks
 from brain_mcp.indexer.scanner import REGION_TAG_TO_IDX, compute_content_hash
 from brain_mcp.indexer.vector_store import VectorStore
 from brain_mcp.storage.database import BrainDB
+from brain_mcp.storage.relations import (
+    KINDS, SUPERSEDES, format_relations, load_relations, note_key, parse_relations, resolve_note,
+    strip_relations,
+)
 from brain_mcp.tools.classifier import classify_region
 from brain_mcp.tools.recent import REGION_NAMES, resolve_region_idx
+from brain_mcp.tools.similar_titles import similar_titles
 
 if TYPE_CHECKING:
     from brain_mcp.indexer.watcher import BrainWatcher
@@ -27,6 +32,7 @@ MAX_CONTENT_SIZE = 1024 * 1024  # 1MB
 MAX_TITLE_LEN = 200
 MAX_TAGS = 20
 MAX_TAG_LEN = 100
+MAX_RELATIONS = 20
 
 IDX_TO_SLUG = {idx: slug for slug, idx in REGION_TAG_TO_IDX.items()}
 REGION_NAME_TO_SLUG = {REGION_NAMES[idx]: slug for idx, slug in IDX_TO_SLUG.items()}
@@ -75,6 +81,35 @@ def sanitize_title(title: str) -> str:
     return title
 
 
+def _merge_relations(
+    db: BrainDB,
+    rel_path: str,
+    target: Path,
+    content: str,
+    requested: dict[str, list[str] | None],
+) -> dict[str, list[str]]:
+    """Relations the stored note will declare. ``None`` keeps what the file and
+    the new content say, a list replaces it. ``ValueError`` on a bad target."""
+    existing = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
+    merged = parse_relations(f"{existing}\n{content}")
+    for kind, names in requested.items():
+        if names is None:
+            continue
+        if len(names) > MAX_RELATIONS:
+            raise ValueError(f"{kind}: at most {MAX_RELATIONS} notes")
+        paths = [resolve_note(db, name) for name in names]
+        if rel_path in paths:
+            raise ValueError(f"{kind}: the note cannot name itself")
+        if kind == SUPERSEDES:
+            known = load_relations(db)
+            for path in paths:
+                if known.supersedes(path, rel_path):
+                    raise ValueError(f"'{path}' already supersedes '{rel_path}'; "
+                                     "store it with supersedes=[] first")
+        merged[kind] = list(dict.fromkeys(note_key(path) for path in paths))
+    return merged
+
+
 def handle_brain_store(
     db: BrainDB,
     vectors: VectorStore,
@@ -88,6 +123,8 @@ def handle_brain_store(
     folder: str = "",
     watcher: BrainWatcher | None = None,
     persist: bool = True,
+    supersedes: list[str] | None = None,
+    contradicts: list[str] | None = None,
 ) -> dict:
     if len(content) > MAX_CONTENT_SIZE:
         return {"error": f"Content exceeds {MAX_CONTENT_SIZE} byte limit"}
@@ -131,7 +168,16 @@ def handle_brain_store(
         rel_path = f"{folder_clean}/{safe_title}.md" if folder_clean else f"{safe_title}.md"
         r_idx = classify_region(safe_title, content, path=rel_path)
 
-    content = _strip_brain_tags(content).rstrip()
+    rel_path = target.relative_to(vault_root).as_posix()
+    try:
+        relations = _merge_relations(db, rel_path, target, content,
+                                     {"supersedes": supersedes, "contradicts": contradicts})
+    except (ValueError, OSError) as exc:
+        return {"error": f"Nothing written. {exc}"}
+
+    content = strip_relations(_strip_brain_tags(content)).rstrip()
+    if any(relations.values()):
+        content += f"\n\n{format_relations(relations)}"
     region_slug = REGION_NAME_TO_SLUG.get(REGION_NAMES[r_idx])
     if region_slug:
         content += f"\n\n#brain/{region_slug}\n"
@@ -148,8 +194,6 @@ def handle_brain_store(
         os.replace(str(tmp_file), str(target))
     except OSError as e:
         return {"error": f"Write failed: {e}"}
-
-    rel_path = str(target.relative_to(vault_root)).replace("\\", "/")
 
     now = datetime.now(UTC)
     content_hash = compute_content_hash(content)
@@ -200,6 +244,15 @@ def handle_brain_store(
     }
     if not persist:
         result["persisted_by"] = "primary"
+
+    named = {kind: [f"{key}.md" for key in relations[kind]] for kind in KINDS if relations[kind]}
+    result.update(named)
+    similar = similar_titles(db, rel_path, safe_title, content_hash,
+                             skip={path for paths in named.values() for path in paths})
+    if similar:
+        result["similar_notes"] = similar
+        result["hint"] = ("If this note makes one of similar_notes outdated, store it again with "
+                          "supersedes=[path]. Otherwise ignore this.")
 
     if title_was_sanitized:
         result["title_sanitized"] = True

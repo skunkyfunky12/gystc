@@ -5,6 +5,8 @@ import sqlite3
 import sys
 from datetime import datetime, UTC
 
+from brain_mcp.storage.relations import sync_relations
+
 MIGRATIONS: list[str] = [
     # v1: initial schema (schema_version is created by run_migrations, NOT here)
     """
@@ -101,7 +103,19 @@ MIGRATIONS: list[str] = [
     CREATE INDEX IF NOT EXISTS idx_archived_versions_path ON archived_note_versions(path);
     CREATE INDEX IF NOT EXISTS idx_archived_versions_hash ON archived_note_versions(content_hash);
     """,
+    # v5: "this note supersedes/contradicts that one" (storage/relations.py).
+    # The target is a name, not an id: it may be indexed later or come back.
+    """
+    CREATE TABLE IF NOT EXISTS relations (
+        source_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+        kind      TEXT NOT NULL,
+        target    TEXT NOT NULL,
+        PRIMARY KEY (source_id, kind, target)
+    );
+    CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title);
+    """,
 ]
+_RELATIONS_VERSION = 5
 
 DEFAULT_REGIONS = [
     (0, "Praefrontaler Cortex", "#3498DB", "Architecture, decisions, planning", "[0.0, 110.0, -145.0]"),
@@ -173,6 +187,14 @@ def run_migrations(conn: sqlite3.Connection) -> None:
                     raise
     finally:
         conn.isolation_level = prev_isolation
+    if current < _RELATIONS_VERSION:
+        # Unchanged notes are never upserted again, so read their lines once.
+        for note in conn.execute(
+            "SELECT id, content FROM notes WHERE content LIKE '%Supersedes: [[%' "
+            "OR content LIKE '%Contradicts: [[%'"
+        ).fetchall():
+            sync_relations(conn, note[0], note[1])
+        conn.commit()
     existing = conn.execute("SELECT COUNT(*) FROM regions").fetchone()[0]
     if existing == 0:
         conn.executemany(

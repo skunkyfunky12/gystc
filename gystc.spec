@@ -87,6 +87,7 @@ a = Analysis(
         'brain_mcp.storage.database',
         'brain_mcp.storage.migrations',
         'brain_mcp.storage.file_lock',
+        'brain_mcp.storage.relations',
         'brain_mcp.indexer.vector_store',
         'brain_mcp.indexer.embedder',
         'brain_mcp.indexer.bundled_model',

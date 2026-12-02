@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from brain_mcp.indexer.embedder import EmbeddingBackend
 from brain_mcp.indexer.vector_store import VectorStore
 from brain_mcp.storage.database import BrainDB
+from brain_mcp.storage.relations import load_relations
 from brain_mcp.tools.recent import REGION_NAMES, resolve_region_idx
 
 MAX_BFS_NEIGHBORS = 200
@@ -59,6 +61,56 @@ def _graph_neighbors(
                     "reason": f"backlink from {note['title']}",
                 }
     return scored
+
+
+def _result_entry(note: sqlite3.Row, chunk: sqlite3.Row | None, similarity: float) -> dict:
+    r_idx = note["region_idx"]
+    entry = {
+        "title": note["title"],
+        "path": note["path"],
+        "region": REGION_NAMES[r_idx] if 0 <= r_idx < 12 else "Stammhirn",
+        "region_idx": r_idx,
+        "similarity": round(similarity, 4),
+        "tags": _safe_parse_tags(note["tags"]),
+        "created": note["created_at"],
+        "modified": note["modified_at"],
+        "word_count": note["word_count"],
+    }
+    if chunk is not None:
+        entry["chunk_heading"] = chunk["heading"]
+        entry["snippet"] = chunk["content"][:300].strip()
+    else:
+        content = note["content"] or ""
+        entry["snippet"] = content[:200].strip()
+        if len(content) > 200:
+            entry["snippet"] += "..."
+    return entry
+
+
+def _apply_relations(db: BrainDB, results: list[dict], region_idx: int | None,
+                     hidden: set[str]) -> list[dict]:
+    """Put the note that holds today right before the one it superseded, also
+    when the search itself missed it, and name superseding and contradicting
+    notes. *hidden* paths and other regions are named but not added."""
+    relations = load_relations(db)
+    by_path = {entry["path"]: entry for entry in results}
+    ordered: dict[str, dict] = {}
+    for entry in results:
+        current = relations.current(entry["path"])
+        if current is not None:
+            entry["superseded_by"] = current
+            if current not in by_path and current not in hidden:
+                note = db.get_note_by_path(current)
+                if note is not None and region_idx in (None, note["region_idx"]):
+                    by_path[current] = _result_entry(note, None, entry["similarity"])
+                    by_path[current]["match_type"] = "successor"
+            if current in by_path:
+                ordered.setdefault(current, by_path[current])
+        ordered.setdefault(entry["path"], entry)
+    for path, entry in ordered.items():
+        if contradicting := relations.contradicts(path):
+            entry["contradicts"] = contradicting
+    return list(ordered.values())
 
 
 def handle_brain_retrieve(
@@ -179,27 +231,7 @@ def handle_brain_retrieve(
         else:
             combined = sem_score
 
-        entry = {
-            "title": note_row["title"],
-            "path": note_row["path"],
-            "region": REGION_NAMES[r_idx] if 0 <= r_idx < 12 else "Stammhirn",
-            "region_idx": r_idx,
-            "similarity": round(combined, 4),
-            "tags": _safe_parse_tags(note_row["tags"]),
-            "created": note_row["created_at"],
-            "modified": note_row["modified_at"],
-            "word_count": note_row["word_count"],
-        }
-
-        if chunk_row is not None:
-            entry["chunk_heading"] = chunk_row["heading"]
-            entry["snippet"] = chunk_row["content"][:300].strip()
-        else:
-            content = note_row["content"] or ""
-            entry["snippet"] = content[:200].strip()
-            if len(content) > 200:
-                entry["snippet"] += "..."
-
+        entry = _result_entry(note_row, chunk_row, combined)
         if graph and semantic:
             entry["match_type"] = "graph+semantic"
         elif graph:
@@ -214,4 +246,4 @@ def handle_brain_retrieve(
     if reranker is not None and query:
         results = reranker.rerank(query, results)
 
-    return results
+    return _apply_relations(db, results, region_idx_filter, source_paths)[:limit]
