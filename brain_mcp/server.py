@@ -770,8 +770,7 @@ async def brain_retrieve(
         return [{"error": f"brain_retrieve timed out after {TOOL_TIMEOUT}s."}]
 
 async def _brain_store_impl(state: BrainState, *, title, content, region, region_idx,
-                            tags, folder, supersedes=None, contradicts=None,
-                            timeout: float = TOOL_TIMEOUT) -> dict:
+                            tags, folder, relations=None, timeout: float = TOOL_TIMEOUT) -> dict:
     """brain_store body. Runs on the dedicated store pool (a slow/stuck store
     must not occupy the shared default executor and starve the instant tools).
 
@@ -798,7 +797,7 @@ async def _brain_store_impl(state: BrainState, *, title, content, region, region
             title=title, content=content, region=region, region_idx=region_idx,
             tags=tags, folder=folder, watcher=state.watcher,
             persist=state.is_writer,
-            supersedes=supersedes, contradicts=contradicts,
+            relations=relations,
         )
 
     try:
@@ -841,7 +840,7 @@ async def brain_store(title: str, content: str, region: str | None = None, regio
     state: BrainState = mcp.get_context().request_context.lifespan_context
     return await _brain_store_impl(state, title=title, content=content, region=region,
                                    region_idx=region_idx, tags=tags, folder=folder,
-                                   supersedes=supersedes, contradicts=contradicts)
+                                   relations={"supersedes": supersedes, "contradicts": contradicts})
 
 @mcp.tool()
 async def brain_related(title: str | None = None, path: str | None = None, limit: int = 10) -> list[dict] | dict:

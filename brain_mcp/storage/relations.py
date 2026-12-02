@@ -44,6 +44,15 @@ def _title_of(key: str) -> str:
     return key.rsplit("/", 1)[-1]
 
 
+def _read_line(line: str) -> tuple[str, str] | None:
+    relation = _LINE_RE.fullmatch(line)
+    if relation is None:
+        return None
+    # Obsidian appends "|alias" when it links to a path.
+    key = relation[2].split("|")[0].replace("\\", "/")
+    return (relation[1].lower(), key) if key else None
+
+
 def _relation_lines(lines: list[str]) -> dict[int, tuple[str, str]]:
     """Line number -> ``(kind, key)``. Lines in a code block are text; one that
     never closes is cut-off text, not a block."""
@@ -51,17 +60,14 @@ def _relation_lines(lines: list[str]) -> dict[int, tuple[str, str]]:
     fenced: dict[int, tuple[str, str]] = {}
     fence = ""
     for n, line in enumerate(lines):
-        if mark := _FENCE_RE.match(line):
-            if not fence:
-                fence = mark[1]
-            elif mark[1].startswith(fence) and line.strip() == mark[1]:
-                fence = ""
-                fenced.clear()
-        elif relation := _LINE_RE.fullmatch(line):
-            # Obsidian appends "|alias" when it links to a path.
-            key = relation[2].split("|")[0].replace("\\", "/")
-            if key:
-                (fenced if fence else declared)[n] = (relation[1].lower(), key)
+        mark = _FENCE_RE.match(line)
+        if mark and not fence:
+            fence = mark[1]
+        elif mark and mark[1].startswith(fence) and line.strip() == mark[1]:
+            fence = ""
+            fenced.clear()
+        elif relation := _read_line(line):
+            (fenced if fence else declared)[n] = relation
     return declared | fenced
 
 

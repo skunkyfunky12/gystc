@@ -30,8 +30,9 @@ class Brain:
 
     def store(self, title, content="text", **kwargs):
         kwargs.setdefault("region", "Hippocampus")
+        relations = {kind: kwargs.pop(kind, None) for kind in ("supersedes", "contradicts")}
         return handle_brain_store(self.db, self.vectors, self.embedder, self.vault,
-                                  title=title, content=content, **kwargs)
+                                  title=title, content=content, relations=relations, **kwargs)
 
     def search(self, query, **kwargs):
         return handle_brain_retrieve(self.db, self.vectors, self.embedder, query=query,

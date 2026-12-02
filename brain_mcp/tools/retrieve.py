@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from brain_mcp.indexer.embedder import EmbeddingBackend
 from brain_mcp.indexer.vector_store import VectorStore
@@ -17,6 +16,12 @@ MAX_BFS_NEIGHBORS = 200
 @runtime_checkable
 class ReRanker(Protocol):
     def rerank(self, query: str, candidates: list[dict]) -> list[dict]: ...
+
+
+class Row(Protocol):
+    """A database row, read by column name."""
+
+    def __getitem__(self, key: str) -> Any: ...
 
 
 def _safe_parse_tags(tags_str: str | None) -> list[str]:
@@ -41,14 +46,14 @@ def _rrf_merge(
     return sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
 
-def _find_sources(db: BrainDB, file_paths: list[str]) -> list[sqlite3.Row]:
+def _find_sources(db: BrainDB, file_paths: list[str]) -> list[Row]:
     """The notes the caller means; a bare filename is enough."""
     notes = [db.get_note_by_path(fp) or db.get_note_by_title(Path(fp).stem) for fp in file_paths]
     return [note for note in notes if note is not None]
 
 
 def _graph_neighbors(
-    db: BrainDB, sources: list[sqlite3.Row], depth: int,
+    db: BrainDB, sources: list[Row], depth: int,
 ) -> dict[int, dict]:
     scored: dict[int, dict] = {}
     for note in sources:
@@ -65,7 +70,7 @@ def _graph_neighbors(
     return scored
 
 
-def _result_entry(note: sqlite3.Row, chunk: sqlite3.Row | None, similarity: float) -> dict:
+def _result_entry(note: Row, chunk: Row | None, similarity: float) -> dict:
     r_idx = note["region_idx"]
     entry = {
         "title": note["title"],
@@ -89,11 +94,19 @@ def _result_entry(note: sqlite3.Row, chunk: sqlite3.Row | None, similarity: floa
     return entry
 
 
+def _add_successor(db: BrainDB, by_path: dict[str, dict], path: str, similarity: float,
+                   region_idx: int | None) -> None:
+    """Add a note the search itself missed, unless it is in another region."""
+    note = db.get_note_by_path(path)
+    if note is not None and region_idx in (None, note["region_idx"]):
+        by_path[path] = _result_entry(note, None, similarity)
+        by_path[path]["match_type"] = "successor"
+
+
 def _apply_relations(db: BrainDB, results: list[dict], region_idx: int | None,
                      hidden: set[str]) -> list[dict]:
-    """Put the note that holds today right before the one it superseded, also
-    when the search itself missed it, and name superseding and contradicting
-    notes. *hidden* paths and other regions are named but not added."""
+    """Put the note that holds today right before the one it superseded, and
+    name superseding and contradicting notes. *hidden* paths are only named."""
     relations = load_relations(db)
     by_path = {entry["path"]: entry for entry in results}
     ordered: dict[str, dict] = {}
@@ -102,10 +115,7 @@ def _apply_relations(db: BrainDB, results: list[dict], region_idx: int | None,
         if current is not None:
             entry["superseded_by"] = current
             if current not in by_path and current not in hidden:
-                note = db.get_note_by_path(current)
-                if note is not None and region_idx in (None, note["region_idx"]):
-                    by_path[current] = _result_entry(note, None, entry["similarity"])
-                    by_path[current]["match_type"] = "successor"
+                _add_successor(db, by_path, current, entry["similarity"], region_idx)
             if current in by_path:
                 ordered.setdefault(current, by_path[current])
         ordered.setdefault(entry["path"], entry)
