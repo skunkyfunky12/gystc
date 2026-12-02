@@ -1,6 +1,7 @@
 # brain_mcp/storage/database.py
 from __future__ import annotations
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -8,6 +9,8 @@ import time
 from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from brain_mcp.storage.migrations import run_migrations
+
+_WORD_RE = re.compile(r"\w+")
 
 # Copies a pruned note's version history into the tombstone table BEFORE the
 # ON DELETE CASCADE destroys it (archive via curation must never wipe
@@ -480,11 +483,13 @@ class BrainDB:
 
     @staticmethod
     def _sanitize_fts_query(query: str) -> str:
-        """Wrap each word in double quotes to escape FTS5 special operators."""
-        words = query.split()
-        if not words:
-            return '""'
-        return " ".join(f'"{w.replace(chr(34), "")}"' for w in words)
+        """Turn free text into "any of these words", best match first (bm25).
+
+        Requiring every word left 26 of 67 plain-language questions without a
+        single keyword hit. Each word is quoted, so FTS5 operators are plain
+        text; a hyphenated word counts as its parts, while ``snake_case`` stays
+        one phrase (``\\w`` keeps the underscore, the FTS tokenizer splits it)."""
+        return " OR ".join(f'"{word}"' for word in _WORD_RE.findall(query)) or '""'
 
     def fts_search(self, query: str, limit: int = 10) -> list[sqlite3.Row]:
         safe_query = self._sanitize_fts_query(query)
