@@ -103,47 +103,30 @@ def cmd_index(args):
         lock.release()
 
 
-def cmd_eval(args):
-    """Measure the search against a question file. Only reads the index."""
-    import json
-    from pathlib import Path
-    from brain_mcp.config import load_config
-    from brain_mcp.evaluate import HIT_LEVELS, compare, evaluate, load_questions
+def _measure_search(config, questions) -> dict:
+    """Ask the questions against the current index, which is only read.
+
+    Raises ``RuntimeError`` if the result would not describe what users get."""
+    from brain_mcp.evaluate import HIT_LEVELS, evaluate
     from brain_mcp.indexer.embedder import SentenceTransformerBackend
     from brain_mcp.indexer.reranker import CrossEncoderReRanker
     from brain_mcp.indexer.vector_store import VectorStore, read_index_stats
     from brain_mcp.storage.database import BrainDB
     from brain_mcp.tools.retrieve import handle_brain_retrieve
 
-    try:
-        questions = load_questions(args.questions)
-        baseline = (json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-                    if args.baseline else None)
-    except (OSError, ValueError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    config = load_config()
     stats = read_index_stats(config.index_path)
     if stats is None or not config.db_path.exists():
-        print(f"ERROR: no readable index in {config.data_dir}. "
-              "Run `python -m brain_mcp index` first.", file=sys.stderr)
-        sys.exit(1)
-    try:
-        # A live daemon may be replacing the file right now: never delete it.
-        vectors = VectorStore.load(config.index_path, dimension=stats[1], delete_corrupt=False)
-    except Exception as exc:  # faiss raises bare RuntimeError on damaged files
-        print(f"ERROR: cannot read {config.index_path}: {exc}", file=sys.stderr)
-        sys.exit(1)
+        raise RuntimeError(f"no readable index in {config.data_dir}. "
+                           "Run `python -m brain_mcp index` first.")
+    # A live daemon may be replacing the file right now: never delete it.
+    vectors = VectorStore.load(config.index_path, dimension=stats[1], delete_corrupt=False)
 
-    # Measure the order users get, including the optional reranker.
     reranker = None
     if config.reranker == "cross-encoder":
         reranker = CrossEncoderReRanker()
         reranker.start_loading()
         if not reranker.wait_ready(timeout=120):
-            print("ERROR: the configured reranker did not load.", file=sys.stderr)
-            sys.exit(1)
+            raise RuntimeError("the configured reranker did not load")
 
     db = BrainDB(config.db_path)
     try:
@@ -156,24 +139,49 @@ def cmd_eval(args):
         )
     finally:
         db.close()
+    return report
+
+
+def _print_report(report: dict, diff: dict) -> None:
+    from brain_mcp.evaluate import HIT_LEVELS
 
     summary = report["summary"]
     hits = "  ".join(f"hit@{k} {summary[f'hit@{k}']}/{summary['questions']}" for k in HIT_LEVELS)
     print(f"{hits}  MRR {summary['mrr']:.3f}")
     for query in report["not_indexed"]:
         print(f"  not indexed, left out: {query}")
-    if args.save:
-        Path(args.save).write_text(json.dumps(report, ensure_ascii=False, indent=1),
-                                   encoding="utf-8")
-    if baseline is not None:
-        diff = compare(baseline, report)
-        for kind, queries in diff.items():
-            for query in queries:
-                print(f"  {kind}: {query}")
-        if len(diff["lost"]) > len(diff["found"]):
-            sys.exit(1)
+    for kind, queries in diff.items():
+        for query in queries:
+            print(f"  {kind}: {query}")
+
+
+def cmd_eval(args):
+    """Measure the search against a question file in ``<data dir>/eval``."""
+    import json
+    from brain_mcp.config import load_config
+    from brain_mcp.evaluate import compare, load_questions
+    from brain_mcp.pathguard import resolve_within
+
+    config = load_config()
+    folder = config.data_dir / "eval"
+    try:
+        questions = load_questions(resolve_within(args.questions, folder))
+        baseline = (json.loads(resolve_within(args.baseline, folder).read_text(encoding="utf-8"))
+                    if args.baseline else None)
+        save_to = resolve_within(args.save, folder) if args.save else None
+        report = _measure_search(config, questions)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if save_to is not None:
+        save_to.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    diff = compare(baseline, report) if baseline is not None else {"lost": [], "found": []}
+    _print_report(report, diff)
     if not report["ranks"]:
         print("ERROR: none of the expected notes is in the index.", file=sys.stderr)
+        sys.exit(1)
+    if len(diff["lost"]) > len(diff["found"]):
         sys.exit(1)
 
 
@@ -438,8 +446,9 @@ def main():
     index_p.add_argument("--force", action="store_true", help="Re-embed all notes")
 
     eval_p = sub.add_parser("eval", help="Measure search quality against a question file")
-    eval_p.add_argument("questions", help='JSON: [{"q": "...", "expect": ["path fragment"]}]')
-    eval_p.add_argument("--save", help="Write the report to this file")
+    eval_p.add_argument("questions", help='File in <data dir>/eval: '
+                        '[{"q": "...", "expect": ["path fragment"]}]')
+    eval_p.add_argument("--save", help="Write the report to this file in the same folder")
     eval_p.add_argument("--baseline",
                         help="Earlier report; exit 1 if more notes were lost than found")
 

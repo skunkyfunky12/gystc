@@ -1,8 +1,8 @@
 """Fixed search test: does the search still find the notes it found before?
 
 A question file lists questions together with the note each one should lead to.
-The file is yours and stays outside the repository -- real questions name real
-projects and people:
+The file is yours and lives in ``<data dir>/eval`` (``~/.gystc/eval``), never in
+a repository -- real questions name real projects and people:
 
     [{"q": "which mail provider do we use?", "expect": ["mail-setup"]}]
 
@@ -26,28 +26,34 @@ class Question:
     expect: tuple[str, ...]
 
 
+def _parse_question(item: object) -> Question:
+    query = item.get("q") if isinstance(item, dict) else None
+    expect = item.get("expect") if isinstance(item, dict) else None
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("no text in 'q'")
+    # An empty fragment is contained in every path: always rank 1.
+    if not isinstance(expect, list) or not expect or not all(
+        isinstance(e, str) and e for e in expect
+    ):
+        raise ValueError("needs 'expect': [\"path fragment\", ...]")
+    return Question(query, tuple(expect))
+
+
 def load_questions(path: Path | str) -> list[Question]:
     """Read a question file; ``ValueError`` on anything that would measure nothing."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, list) or not data:
         raise ValueError(f"{path}: expected a non-empty list of questions")
-    questions: list[Question] = []
-    seen: set[str] = set()
+    questions: dict[str, Question] = {}
     for n, item in enumerate(data, start=1):
-        query = item.get("q") if isinstance(item, dict) else None
-        expect = item.get("expect") if isinstance(item, dict) else None
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError(f"{path}: question {n} has no text in 'q'")
-        # An empty fragment is contained in every path: always rank 1.
-        if not isinstance(expect, list) or not expect or not all(
-            isinstance(e, str) and e for e in expect
-        ):
-            raise ValueError(f"{path}: question {n} needs 'expect': [\"path fragment\", ...]")
-        if query in seen:  # reports are keyed by the question text
-            raise ValueError(f"{path}: question {n} appears twice: {query!r}")
-        seen.add(query)
-        questions.append(Question(query, tuple(expect)))
-    return questions
+        try:
+            question = _parse_question(item)
+        except ValueError as exc:
+            raise ValueError(f"{path}: question {n}: {exc}") from exc
+        if question.query in questions:  # reports are keyed by the question text
+            raise ValueError(f"{path}: question {n} appears twice: {question.query!r}")
+        questions[question.query] = question
+    return list(questions.values())
 
 
 def _matches(path: str, expect: tuple[str, ...]) -> bool:

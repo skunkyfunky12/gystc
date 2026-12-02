@@ -85,7 +85,8 @@ def test_renamed_section_updates_the_chunk_heading(db, tmp_path, mock_embedder):
     note.write_text(LONG.replace("## Part 3", "## Renamed"), encoding="utf-8")
     index_vault(db, vectors, mock_embedder, note.parent, {})
     headings = [c["heading"] for c in db.get_chunks_for_note(db.get_note_by_path("n.md")["id"])]
-    assert "Renamed" in headings and "Part 3" not in headings
+    assert "Renamed" in headings
+    assert "Part 3" not in headings
 
 
 # --- heal_index --------------------------------------------------------------
