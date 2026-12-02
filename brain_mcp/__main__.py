@@ -109,6 +109,63 @@ def cmd_index(args):
         lock.release()
 
 
+def cmd_eval(args):
+    """Measure the search against a question file. Only reads the index."""
+    import json
+    from pathlib import Path
+    from brain_mcp.config import load_config
+    from brain_mcp.evaluate import HIT_LEVELS, compare, evaluate, load_questions
+    from brain_mcp.indexer.embedder import SentenceTransformerBackend
+    from brain_mcp.indexer.vector_store import VectorStore, read_index_stats
+    from brain_mcp.storage.database import BrainDB
+    from brain_mcp.tools.retrieve import handle_brain_retrieve
+
+    try:
+        questions = load_questions(args.questions)
+        baseline = (json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+                    if args.baseline else None)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    config = load_config()
+    # VectorStore.load() deletes a file it cannot read, so look before loading.
+    stats = read_index_stats(config.index_path)
+    if stats is None or not config.db_path.exists():
+        print(f"ERROR: no readable index in {config.data_dir}. "
+              "Run `python -m brain_mcp index` first.", file=sys.stderr)
+        sys.exit(1)
+
+    db = BrainDB(config.db_path)
+    try:
+        vectors = VectorStore.load(config.index_path, dimension=stats[1])
+        embedder = SentenceTransformerBackend(config.model_name)
+        report = evaluate(
+            questions,
+            search=lambda q: handle_brain_retrieve(db, vectors, embedder, query=q,
+                                                   limit=max(HIT_LEVELS)),
+            indexed_paths=db.get_all_note_paths(),
+        )
+    finally:
+        db.close()
+
+    summary = report["summary"]
+    hits = "  ".join(f"hit@{k} {summary[f'hit@{k}']}/{summary['questions']}" for k in HIT_LEVELS)
+    print(f"{hits}  MRR {summary['mrr']:.3f}")
+    for query in report["not_indexed"]:
+        print(f"  not indexed, left out: {query}")
+    if args.save:
+        Path(args.save).write_text(json.dumps(report, ensure_ascii=False, indent=1),
+                                   encoding="utf-8")
+    if baseline is not None:
+        diff = compare(baseline, report)
+        for kind, queries in diff.items():
+            for query in queries:
+                print(f"  {kind}: {query}")
+        if len(diff["lost"]) > len(diff["found"]):
+            sys.exit(1)
+
+
 def cmd_serve(args):
     from brain_mcp.server import mcp
     mcp.run(transport="stdio")
@@ -369,6 +426,12 @@ def main():
     index_p.add_argument("--vault", type=str, help="Vault directory path")
     index_p.add_argument("--force", action="store_true", help="Re-embed all notes")
 
+    eval_p = sub.add_parser("eval", help="Measure search quality against a question file")
+    eval_p.add_argument("questions", help='JSON: [{"q": "...", "expect": ["path fragment"]}]')
+    eval_p.add_argument("--save", help="Write the report to this file")
+    eval_p.add_argument("--baseline",
+                        help="Earlier report; exit 1 if more notes were lost than found")
+
     config_p = sub.add_parser("config", help="Manage configuration")
     config_p.add_argument("config_action", choices=["init", "show", "set", "reset"],
                           help="init | show | set | reset")
@@ -386,6 +449,8 @@ def main():
     args = parser.parse_args()
     if args.command == "index":
         cmd_index(args)
+    elif args.command == "eval":
+        cmd_eval(args)
     elif args.command == "config":
         cmd_config(args)
     elif args.command == "daemon":
