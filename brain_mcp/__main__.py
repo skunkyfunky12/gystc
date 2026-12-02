@@ -110,6 +110,7 @@ def cmd_eval(args):
     from brain_mcp.config import load_config
     from brain_mcp.evaluate import HIT_LEVELS, compare, evaluate, load_questions
     from brain_mcp.indexer.embedder import SentenceTransformerBackend
+    from brain_mcp.indexer.reranker import CrossEncoderReRanker
     from brain_mcp.indexer.vector_store import VectorStore, read_index_stats
     from brain_mcp.storage.database import BrainDB
     from brain_mcp.tools.retrieve import handle_brain_retrieve
@@ -123,21 +124,34 @@ def cmd_eval(args):
         sys.exit(1)
 
     config = load_config()
-    # VectorStore.load() deletes a file it cannot read, so look before loading.
     stats = read_index_stats(config.index_path)
     if stats is None or not config.db_path.exists():
         print(f"ERROR: no readable index in {config.data_dir}. "
               "Run `python -m brain_mcp index` first.", file=sys.stderr)
         sys.exit(1)
+    try:
+        # A live daemon may be replacing the file right now: never delete it.
+        vectors = VectorStore.load(config.index_path, dimension=stats[1], delete_corrupt=False)
+    except Exception as exc:  # faiss raises bare RuntimeError on damaged files
+        print(f"ERROR: cannot read {config.index_path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    # Measure the order users get, including the optional reranker.
+    reranker = None
+    if config.reranker == "cross-encoder":
+        reranker = CrossEncoderReRanker()
+        reranker.start_loading()
+        if not reranker.wait_ready(timeout=120):
+            print("ERROR: the configured reranker did not load.", file=sys.stderr)
+            sys.exit(1)
 
     db = BrainDB(config.db_path)
     try:
-        vectors = VectorStore.load(config.index_path, dimension=stats[1])
         embedder = SentenceTransformerBackend(config.model_name)
         report = evaluate(
             questions,
             search=lambda q: handle_brain_retrieve(db, vectors, embedder, query=q,
-                                                   limit=max(HIT_LEVELS)),
+                                                   limit=max(HIT_LEVELS), reranker=reranker),
             indexed_paths=db.get_all_note_paths(),
         )
     finally:
@@ -158,6 +172,9 @@ def cmd_eval(args):
                 print(f"  {kind}: {query}")
         if len(diff["lost"]) > len(diff["found"]):
             sys.exit(1)
+    if not report["ranks"]:
+        print("ERROR: none of the expected notes is in the index.", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_serve(args):

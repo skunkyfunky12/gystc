@@ -158,8 +158,9 @@ def index_vault(
         if not chunks:
             stale_vectors += db.delete_chunks_for_note(note_id)
             continue
-        existing = [c["content_hash"] for c in db.get_chunks_for_note(note_id)]
-        if existing != [c["content_hash"] for c in chunks]:
+        # The hash covers the body only; a renamed section changes the heading.
+        existing = [(c["heading"], c["content_hash"]) for c in db.get_chunks_for_note(note_id)]
+        if existing != [(c["heading"], c["content_hash"]) for c in chunks]:
             stale_vectors += db.replace_chunks(note_id, chunks)
     # Safe on force too: the stamps were cleared together with the store, so
     # nothing stale can name an id that now belongs to a fresh vector.

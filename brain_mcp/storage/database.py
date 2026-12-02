@@ -1,17 +1,16 @@
 # brain_mcp/storage/database.py
 from __future__ import annotations
 import json
-import re
 import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import Iterable
 from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from brain_mcp.storage.migrations import run_migrations
 
-_WORD_RE = re.compile(r"\w+")
 # Bound parameters per statement; SQLite builds older than 3.32 stop at 999.
 _SQL_BATCH = 900
 
@@ -32,6 +31,29 @@ _TOMBSTONE_VERSIONS_SQL = """
         SELECT 1 FROM archived_note_versions a
         WHERE a.path = ? AND a.content_hash = nv.content_hash)
 """
+
+
+def _words(text: str) -> list[str]:
+    """Split on punctuation and spaces. Combining marks belong to their word
+    (decomposed umlauts, Indic vowel signs), which ``\\w`` does not know, and so
+    does the underscore."""
+    return "".join(
+        c if c.isalnum() or c == "_" or unicodedata.category(c).startswith("M") else " "
+        for c in text
+    ).split()
+
+
+def _fts_queries(query: str) -> tuple[str, str]:
+    """``(every word, any word)`` as FTS5 expressions; empty strings if the query
+    has no words. Everything is quoted, so FTS5 operators are plain text.
+
+    Quoting a token with punctuation inside ("v1.4.5") makes it a phrase: its
+    parts must stand next to each other. Any-word also accepts the parts, so
+    "CRM-Mails" finds a note about CRM."""
+    tokens = [parts for token in query.split() if (parts := _words(token))]
+    phrases = [" ".join(parts) for parts in tokens]
+    any_of = dict.fromkeys(phrases + [part for parts in tokens for part in parts])
+    return " ".join(f'"{p}"' for p in phrases), " OR ".join(f'"{p}"' for p in any_of)
 
 
 class BrainDB:
@@ -512,18 +534,25 @@ class BrainDB:
             visited.discard(note_id)
             return visited
 
-    @staticmethod
-    def _sanitize_fts_query(query: str) -> str:
-        """Turn free text into "any of these words", best match first (bm25).
-
-        Requiring every word left 26 of 67 plain-language questions without a
-        single keyword hit. Each word is quoted, so FTS5 operators are plain
-        text; a hyphenated word counts as its parts, while ``snake_case`` stays
-        one phrase (``\\w`` keeps the underscore, the FTS tokenizer splits it)."""
-        return " OR ".join(f'"{word}"' for word in _WORD_RE.findall(query)) or '""'
-
     def fts_search(self, query: str, limit: int = 10) -> list[sqlite3.Row]:
-        safe_query = self._sanitize_fts_query(query)
+        """Keyword search: notes containing every word first, then notes
+        containing any of them, each group best match first (bm25).
+
+        Every word alone left 26 of 67 plain-language questions without a hit;
+        any word alone pushed 65 of 150 exact identifiers (versions, IPs, file
+        paths) out of the top ten."""
+        every_word, any_word = _fts_queries(query)
+        if not every_word:
+            return []
+        rows = self._fts_match(every_word, limit)
+        if rows is None or len(rows) >= limit:
+            return rows or []
+        seen = {row["id"] for row in rows}
+        partial = self._fts_match(any_word, limit) or []
+        return (rows + [row for row in partial if row["id"] not in seen])[:limit]
+
+    def _fts_match(self, fts_query: str, limit: int) -> list[sqlite3.Row] | None:
+        """Run one FTS5 expression; ``None`` if it failed (logged)."""
         for attempt in (1, 2):
             with self._lock:
                 try:
@@ -532,7 +561,7 @@ class BrainDB:
                            JOIN notes n ON n.id = notes_fts.rowid
                            WHERE notes_fts MATCH ?
                            ORDER BY rank LIMIT ?""",
-                        (safe_query, limit),
+                        (fts_query, limit),
                     ).fetchall()
                 except sqlite3.OperationalError as exc:
                     # NEVER swallow silently: 'database is locked' or a
@@ -540,15 +569,15 @@ class BrainDB:
                     # "the brain has no memory of this" (FTS is the only
                     # search path while the model loads).
                     if not (attempt == 1 and "locked" in str(exc).lower()):
-                        print(f"fts_search failed (query={query!r}): {exc}", file=sys.stderr)
-                        return []
+                        print(f"fts_search failed (query={fts_query!r}): {exc}", file=sys.stderr)
+                        return None
                     # fall through: retry once after backing off below
             # Back off OUTSIDE the RLock: the contention is cross-process
             # (in-process callers share this lock and busy_timeout already
             # waited), so sleeping while holding it would stall every other
             # DB call -- including the 'instant' brain_status/brain_recent.
             time.sleep(0.1)
-        return []
+        return None
 
     def get_recent_notes(self, days: int = 7, region_idx: int | None = None, limit: int = 20) -> list[sqlite3.Row]:
         cutoff = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%d")

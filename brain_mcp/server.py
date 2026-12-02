@@ -251,7 +251,11 @@ def _periodic_faiss_save(state: BrainState) -> None:
             if not state.is_writer:
                 continue
         try:
-            if state.vectors.size > 0 and state.vectors.dirty:
+            # A missing file is written again even if nothing changed: another
+            # process deletes it when it cannot read it (VectorStore.load).
+            if state.vectors.size > 0 and (
+                state.vectors.dirty or not state.config.index_path.exists()
+            ):
                 state.vectors.save(state.config.index_path)
         except Exception as exc:
             print(f"WARNING: Periodic FAISS save failed: {exc}", file=sys.stderr)

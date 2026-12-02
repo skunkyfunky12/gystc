@@ -35,6 +35,7 @@ def test_load_questions(tmp_path):
     [{"q": "a question", "expect": []}],
     [{"q": "a question", "expect": "a-string-not-a-list"}],
     [{"q": "a question", "expect": [""]}],       # "" is a substring of every path
+    [{"q": "twice", "expect": ["a"]}, {"q": "twice", "expect": ["b"]}],   # ranks are per question
 ])
 def test_load_questions_rejects_what_would_measure_nothing(tmp_path, bad):
     with pytest.raises(ValueError):
@@ -72,12 +73,18 @@ def test_evaluate_reports_search_errors_instead_of_counting_a_miss():
 
 def test_compare_names_lost_and_found_questions():
     diff = compare({"ranks": {"a": 1, "b": 3, "c": None}},
-                   {"ranks": {"a": None, "b": 3, "c": 2}})
+                   {"ranks": {"a": None, "b": 3, "c": 2}, "not_indexed": []})
     assert diff == {"lost": ["a"], "found": ["c"]}
 
 
 def test_compare_ignores_questions_missing_on_one_side():
-    assert compare({"ranks": {"old": 1}}, {"ranks": {"new": None}}) == {"lost": [], "found": []}
+    assert compare({"ranks": {"old": 1}}, {"ranks": {"new": None}, "not_indexed": []}) == {"lost": [], "found": []}
+
+
+def test_compare_counts_a_note_that_left_the_index_as_lost():
+    """Otherwise a run that lost every note from the index would pass."""
+    assert compare({"ranks": {"a": 1, "b": None}},
+                   {"ranks": {}, "not_indexed": ["a", "b"]}) == {"lost": ["a"], "found": []}
 
 
 # --- CLI -------------------------------------------------------------------
@@ -136,3 +143,65 @@ def test_cli_eval_never_deletes_an_index_it_cannot_read(
         _run_cli(monkeypatch, qs)
     assert exc.value.code == 1
     assert index.read_bytes() == b"not an index"
+
+
+def test_cli_eval_fails_when_no_question_could_be_measured(
+        eval_env, tmp_path, monkeypatch, capsys):
+    qs = _write(tmp_path / "q.json", [{"q": "alpha", "expect": ["no-such-note"]}])
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, qs)
+    assert exc.value.code == 1
+
+
+def test_cli_eval_survives_an_index_that_turns_unreadable_between_two_reads(
+        eval_env, tmp_path, monkeypatch, capsys):
+    """A live daemon replaces the file at any moment; eval must never delete it."""
+    import brain_mcp.indexer.vector_store as vs
+    index = eval_env / "index.faiss"
+    real = vs.read_index_stats
+
+    def stats_then_damage(path):
+        stats = real(path)
+        index.write_bytes(b"being replaced")
+        return stats
+
+    monkeypatch.setattr(vs, "read_index_stats", stats_then_damage)
+    qs = _write(tmp_path / "q.json", [{"q": "alpha", "expect": ["alpha.md"]}])
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, qs)
+    assert exc.value.code == 1
+    assert index.read_bytes() == b"being replaced"
+
+
+class _ReversingReRanker:
+    ready = True
+
+    def start_loading(self):
+        pass
+
+    def wait_ready(self, timeout=0):
+        return self.ready
+
+    def rerank(self, query, candidates):
+        return candidates[::-1]
+
+
+def test_cli_eval_measures_the_configured_reranker(eval_env, tmp_path, monkeypatch, capsys):
+    """Users get the reranked order, so that is the order to measure."""
+    (eval_env / "config.json").write_text('{"reranker": "cross-encoder"}', encoding="utf-8")
+    monkeypatch.setattr("brain_mcp.indexer.reranker.CrossEncoderReRanker", _ReversingReRanker)
+    qs = _write(tmp_path / "q.json", [{"q": "alpha text", "expect": ["alpha.md"]}])
+    _run_cli(monkeypatch, qs, "--save", tmp_path / "run.json")
+    ranks = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))["ranks"]
+    assert ranks == {"alpha text": 2}
+
+
+def test_cli_eval_refuses_to_measure_without_the_configured_reranker(
+        eval_env, tmp_path, monkeypatch, capsys):
+    (eval_env / "config.json").write_text('{"reranker": "cross-encoder"}', encoding="utf-8")
+    monkeypatch.setattr("brain_mcp.indexer.reranker.CrossEncoderReRanker", _ReversingReRanker)
+    monkeypatch.setattr(_ReversingReRanker, "ready", False)
+    qs = _write(tmp_path / "q.json", [{"q": "alpha", "expect": ["alpha.md"]}])
+    with pytest.raises(SystemExit) as exc:
+        _run_cli(monkeypatch, qs)
+    assert exc.value.code == 1

@@ -32,6 +32,7 @@ def load_questions(path: Path | str) -> list[Question]:
     if not isinstance(data, list) or not data:
         raise ValueError(f"{path}: expected a non-empty list of questions")
     questions: list[Question] = []
+    seen: set[str] = set()
     for n, item in enumerate(data, start=1):
         query = item.get("q") if isinstance(item, dict) else None
         expect = item.get("expect") if isinstance(item, dict) else None
@@ -42,6 +43,9 @@ def load_questions(path: Path | str) -> list[Question]:
             isinstance(e, str) and e for e in expect
         ):
             raise ValueError(f"{path}: question {n} needs 'expect': [\"path fragment\", ...]")
+        if query in seen:  # reports are keyed by the question text
+            raise ValueError(f"{path}: question {n} appears twice: {query!r}")
+        seen.add(query)
         questions.append(Question(query, tuple(expect)))
     return questions
 
@@ -91,8 +95,11 @@ def evaluate(
 
 
 def compare(baseline: dict, current: dict) -> dict:
-    """Questions answered in only one of two reports (asked in both)."""
-    before, after = baseline["ranks"], current["ranks"]
+    """Questions answered in only one of two reports (asked in both).
+
+    A note that has left the index since the baseline counts as lost."""
+    before = baseline["ranks"]
+    after = {**current["ranks"], **dict.fromkeys(current["not_indexed"])}
     shared = [q for q in after if q in before]
     return {
         "lost": [q for q in shared if before[q] is not None and after[q] is None],

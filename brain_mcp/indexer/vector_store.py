@@ -178,13 +178,15 @@ class VectorStore:
             raise
 
     @classmethod
-    def load(cls, path: Path | str, dimension: int = 384) -> VectorStore:
+    def load(cls, path: Path | str, dimension: int = 384,
+             delete_corrupt: bool = True) -> VectorStore:
         """Load an index from *path*, or return an empty store if the file
         does not exist or is corrupted.
 
         A corrupted file is deleted and flagged via ``corrupted_on_load`` --
         a writer must run ``consistency.heal_index`` before indexing, otherwise
-        nothing re-embeds and ids collide."""
+        nothing re-embeds and ids collide. Callers that only read pass
+        ``delete_corrupt=False`` and get the error instead."""
         store = cls(dimension=dimension)
         path = Path(path)
         if path.exists():
@@ -198,6 +200,8 @@ class VectorStore:
                     store._next_id = int(stored_ids.max()) + 1
                     store._loaded_below = store._next_id
             except Exception as e:
+                if not delete_corrupt:
+                    raise
                 store.corrupted_on_load = True
                 print(
                     f"WARNING: FAISS index corrupted, deleting it: {e}. "

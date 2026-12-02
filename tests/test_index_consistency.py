@@ -5,8 +5,12 @@ no row any more. Two notes with the same title in different folders leaked new
 vectors on every single reconcile, and a killed writer leaves the two files out
 of step because brain.db commits at once while index.faiss is saved every minute.
 """
+import threading
+import types
+
 import pytest
 
+from brain_mcp import server
 from brain_mcp.indexer.consistency import heal_index
 from brain_mcp.indexer.pipeline import index_vault
 from brain_mcp.indexer.vector_store import VectorStore
@@ -69,6 +73,19 @@ def test_each_note_of_the_same_title_keeps_its_own_links(db, twin_vault, mock_em
         twin = db.get_note_by_path(f"{folder}/Twin.md")["id"]
         target = db.get_note_by_path(f"Target {folder}.md")["id"]
         assert db.get_neighbor_ids(twin) == {target}
+
+
+def test_renamed_section_updates_the_chunk_heading(db, tmp_path, mock_embedder):
+    """Only the body was compared, so the search kept naming the old section."""
+    note = tmp_path / "vault" / "n.md"
+    note.parent.mkdir()
+    note.write_text(LONG, encoding="utf-8")
+    vectors = VectorStore(384)
+    index_vault(db, vectors, mock_embedder, note.parent, {})
+    note.write_text(LONG.replace("## Part 3", "## Renamed"), encoding="utf-8")
+    index_vault(db, vectors, mock_embedder, note.parent, {})
+    headings = [c["heading"] for c in db.get_chunks_for_note(db.get_note_by_path("n.md")["id"])]
+    assert "Renamed" in headings and "Part 3" not in headings
 
 
 # --- heal_index --------------------------------------------------------------
@@ -223,30 +240,54 @@ def test_cli_index_drops_dead_vectors(writer_env, monkeypatch):
     assert VectorStore.load(writer_env / "index.faiss").size == 1
 
 
-def test_periodic_save_skips_an_unchanged_index(tmp_path, monkeypatch, mock_embedder):
-    """A 31 MB index written every minute is 45 GB a day, changed or not."""
-    import types
-    import threading
-    from brain_mcp import server
-
+@pytest.fixture
+def saver(tmp_path, mock_embedder, monkeypatch):
+    """Runs the periodic saver for five ticks; returns how often it saved."""
     class Counting(VectorStore):
         saves = 0
 
         def save(self, path):
             super().save(path)
-            Counting.saves += 1
+            self.saves += 1
 
     vectors = Counting(384)
     vectors.add(mock_embedder.embed(["a"]))
+    index_path = tmp_path / "i.faiss"
     state = types.SimpleNamespace(
         _shut_done=False, _shutdown_lock=threading.Lock(), is_writer=True, vectors=vectors,
-        config=types.SimpleNamespace(index_path=tmp_path / "i.faiss"))
-    ticks = iter(range(5))
+        config=types.SimpleNamespace(index_path=index_path))
 
-    def tick(_seconds):
-        if next(ticks, None) is None:
-            state._shut_done = True
+    def run(on_tick=lambda n: None):
+        ticks = iter(range(5))
 
-    monkeypatch.setattr("time.sleep", tick)
-    server._periodic_faiss_save(state)
-    assert Counting.saves == 1
+        def tick(_seconds):
+            n = next(ticks, None)
+            if n is None:
+                state._shut_done = True
+            else:
+                on_tick(n)
+
+        monkeypatch.setattr("time.sleep", tick)
+        server._periodic_faiss_save(state)
+        return vectors.saves
+
+    return types.SimpleNamespace(run=run, index_path=index_path)
+
+
+def test_periodic_save_skips_an_unchanged_index(saver):
+    """A 31 MB index written every minute is 45 GB a day, changed or not."""
+    assert saver.run() == 1
+
+
+def test_periodic_save_restores_a_deleted_index_file(saver):
+    """VectorStore.load() in another process deletes a file it cannot read."""
+    assert saver.run(on_tick=lambda n: n == 3 and saver.index_path.unlink()) == 2
+    assert saver.index_path.exists()
+
+
+def test_load_can_be_told_to_keep_an_unreadable_file(tmp_path):
+    path = tmp_path / "i.faiss"
+    path.write_bytes(b"busy")
+    with pytest.raises(RuntimeError):
+        VectorStore.load(path, delete_corrupt=False)
+    assert path.read_bytes() == b"busy"
