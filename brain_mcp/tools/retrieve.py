@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from brain_mcp.indexer.embedder import EmbeddingBackend
 from brain_mcp.indexer.vector_store import VectorStore
 from brain_mcp.storage.database import BrainDB
+from brain_mcp.storage.relations import load_relations
 from brain_mcp.tools.recent import REGION_NAMES, resolve_region_idx
 
 MAX_BFS_NEIGHBORS = 200
@@ -15,6 +16,12 @@ MAX_BFS_NEIGHBORS = 200
 @runtime_checkable
 class ReRanker(Protocol):
     def rerank(self, query: str, candidates: list[dict]) -> list[dict]: ...
+
+
+class Row(Protocol):
+    """A database row, read by column name."""
+
+    def __getitem__(self, key: str) -> Any: ...
 
 
 def _safe_parse_tags(tags_str: str | None) -> list[str]:
@@ -39,15 +46,17 @@ def _rrf_merge(
     return sorted(scores.items(), key=lambda x: x[1], reverse=True)
 
 
+def _find_sources(db: BrainDB, file_paths: list[str]) -> list[Row]:
+    """The notes the caller means; a bare filename is enough."""
+    notes = [db.get_note_by_path(fp) or db.get_note_by_title(Path(fp).stem) for fp in file_paths]
+    return [note for note in notes if note is not None]
+
+
 def _graph_neighbors(
-    db: BrainDB, file_paths: list[str], depth: int,
+    db: BrainDB, sources: list[Row], depth: int,
 ) -> dict[int, dict]:
     scored: dict[int, dict] = {}
-    for fp in file_paths:
-        stem = Path(fp).stem
-        note = db.get_note_by_path(fp) or db.get_note_by_title(stem)
-        if note is None:
-            continue
+    for note in sources:
         neighbor_ids = list(db.get_neighbor_ids(note["id"], depth=depth))[:MAX_BFS_NEIGHBORS]
         neighbors = db.get_notes_by_ids(neighbor_ids)
         for neighbor in neighbors:
@@ -59,6 +68,61 @@ def _graph_neighbors(
                     "reason": f"backlink from {note['title']}",
                 }
     return scored
+
+
+def _result_entry(note: Row, chunk: Row | None, similarity: float) -> dict:
+    r_idx = note["region_idx"]
+    entry = {
+        "title": note["title"],
+        "path": note["path"],
+        "region": REGION_NAMES[r_idx] if 0 <= r_idx < 12 else "Stammhirn",
+        "region_idx": r_idx,
+        "similarity": round(similarity, 4),
+        "tags": _safe_parse_tags(note["tags"]),
+        "created": note["created_at"],
+        "modified": note["modified_at"],
+        "word_count": note["word_count"],
+    }
+    if chunk is not None:
+        entry["chunk_heading"] = chunk["heading"]
+        entry["snippet"] = chunk["content"][:300].strip()
+    else:
+        content = note["content"] or ""
+        entry["snippet"] = content[:200].strip()
+        if len(content) > 200:
+            entry["snippet"] += "..."
+    return entry
+
+
+def _add_successor(db: BrainDB, by_path: dict[str, dict], path: str, similarity: float,
+                   region_idx: int | None) -> None:
+    """Add a note the search itself missed, unless it is in another region."""
+    note = db.get_note_by_path(path)
+    if note is not None and region_idx in (None, note["region_idx"]):
+        by_path[path] = _result_entry(note, None, similarity)
+        by_path[path]["match_type"] = "successor"
+
+
+def _apply_relations(db: BrainDB, results: list[dict], region_idx: int | None,
+                     hidden: set[str]) -> list[dict]:
+    """Put the note that holds today right before the one it superseded, and
+    name superseding and contradicting notes. *hidden* paths are only named."""
+    relations = load_relations(db)
+    by_path = {entry["path"]: entry for entry in results}
+    ordered: dict[str, dict] = {}
+    for entry in results:
+        current = relations.current(entry["path"])
+        if current is not None:
+            entry["superseded_by"] = current
+            if current not in by_path and current not in hidden:
+                _add_successor(db, by_path, current, entry["similarity"], region_idx)
+            if current in by_path:
+                ordered.setdefault(current, by_path[current])
+        ordered.setdefault(entry["path"], entry)
+    for path, entry in ordered.items():
+        if contradicting := relations.contradicts(path):
+            entry["contradicts"] = contradicting
+    return list(ordered.values())
 
 
 def handle_brain_retrieve(
@@ -84,8 +148,9 @@ def handle_brain_retrieve(
     graph_scored: dict[int, dict] = {}
     source_paths: set[str] = set()
     if file_paths:
-        source_paths = set(file_paths)
-        graph_scored = _graph_neighbors(db, file_paths, depth)
+        sources = _find_sources(db, file_paths)
+        source_paths = {note["path"] for note in sources}
+        graph_scored = _graph_neighbors(db, sources, depth)
 
     semantic_scored: dict[int, dict] = {}
     if query:
@@ -179,27 +244,7 @@ def handle_brain_retrieve(
         else:
             combined = sem_score
 
-        entry = {
-            "title": note_row["title"],
-            "path": note_row["path"],
-            "region": REGION_NAMES[r_idx] if 0 <= r_idx < 12 else "Stammhirn",
-            "region_idx": r_idx,
-            "similarity": round(combined, 4),
-            "tags": _safe_parse_tags(note_row["tags"]),
-            "created": note_row["created_at"],
-            "modified": note_row["modified_at"],
-            "word_count": note_row["word_count"],
-        }
-
-        if chunk_row is not None:
-            entry["chunk_heading"] = chunk_row["heading"]
-            entry["snippet"] = chunk_row["content"][:300].strip()
-        else:
-            content = note_row["content"] or ""
-            entry["snippet"] = content[:200].strip()
-            if len(content) > 200:
-                entry["snippet"] += "..."
-
+        entry = _result_entry(note_row, chunk_row, combined)
         if graph and semantic:
             entry["match_type"] = "graph+semantic"
         elif graph:
@@ -214,4 +259,4 @@ def handle_brain_retrieve(
     if reranker is not None and query:
         results = reranker.rerank(query, results)
 
-    return results
+    return _apply_relations(db, results, region_idx_filter, source_paths)[:limit]

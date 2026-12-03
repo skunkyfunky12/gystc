@@ -595,6 +595,10 @@ WHEN NOT TO SEARCH:
 - You already have enough context from the conversation.
 - You just searched and got results — don't search again with a rephrased query.
 
+OUTDATED NOTES:
+- Storing a new state of something already noted? Pass supersedes=[path of the old note].
+- A result with superseded_by is outdated; use the note it names.
+
 KEEP IT FAST:
 - brain_recent and brain_status need no model — use them when the model is still loading.
 - brain_retrieve with only file_paths does graph traversal without embeddings.
@@ -766,7 +770,7 @@ async def brain_retrieve(
         return [{"error": f"brain_retrieve timed out after {TOOL_TIMEOUT}s."}]
 
 async def _brain_store_impl(state: BrainState, *, title, content, region, region_idx,
-                            tags, folder, timeout: float = TOOL_TIMEOUT) -> dict:
+                            tags, folder, relations=None, timeout: float = TOOL_TIMEOUT) -> dict:
     """brain_store body. Runs on the dedicated store pool (a slow/stuck store
     must not occupy the shared default executor and starve the instant tools).
 
@@ -793,6 +797,7 @@ async def _brain_store_impl(state: BrainState, *, title, content, region, region
             title=title, content=content, region=region, region_idx=region_idx,
             tags=tags, folder=folder, watcher=state.watcher,
             persist=state.is_writer,
+            relations=relations,
         )
 
     try:
@@ -817,7 +822,8 @@ async def _brain_store_impl(state: BrainState, *, title, content, region, region
 
 @mcp.tool()
 async def brain_store(title: str, content: str, region: str | None = None, region_idx: int | None = None,
-                tags: list[str] | None = None, folder: str = "") -> dict:
+                tags: list[str] | None = None, folder: str = "",
+                supersedes: list[str] | None = None, contradicts: list[str] | None = None) -> dict:
     """Save knowledge to the vault. Creates or updates a .md file. Auto-versioned.
 
     Args:
@@ -827,10 +833,14 @@ async def brain_store(title: str, content: str, region: str | None = None, regio
         region_idx: Region index 0-11 (overrides name)
         tags: Additional tags (max 20)
         folder: Subfolder in vault (e.g. "02 Projekte")
+        supersedes: Paths of older notes this one makes outdated. Search then shows this note
+            first. They are not edited. Omit to keep what the note says, [] to take it back.
+        contradicts: Paths of notes that claim otherwise while it is open which one is right
     """
     state: BrainState = mcp.get_context().request_context.lifespan_context
     return await _brain_store_impl(state, title=title, content=content, region=region,
-                                   region_idx=region_idx, tags=tags, folder=folder)
+                                   region_idx=region_idx, tags=tags, folder=folder,
+                                   relations={"supersedes": supersedes, "contradicts": contradicts})
 
 @mcp.tool()
 async def brain_related(title: str | None = None, path: str | None = None, limit: int = 10) -> list[dict] | dict:

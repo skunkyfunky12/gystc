@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from brain_mcp.storage.migrations import run_migrations
+from brain_mcp.storage.relations import sync_relations
 
 # Bound parameters per statement; SQLite builds older than 3.32 stop at 999.
 _SQL_BATCH = 900
@@ -146,6 +147,7 @@ class BrainDB:
                     (old["id"], old["title"], old["content"]),
                 )
             self._conn.execute("INSERT INTO notes_fts(rowid, title, content) VALUES (?, ?, ?)", (note_id, title, content))
+            sync_relations(self._conn, note_id, content)
             self._conn.commit()
         return note_id
 

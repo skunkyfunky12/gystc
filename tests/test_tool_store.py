@@ -182,9 +182,14 @@ def test_store_sanitized_title_warning(tmp_path, mock_embedder):
 # Tag stripping without the quadratic scan (Sonar S8786)
 # --------------------------------------------------------------------------
 
-# The pattern _strip_brain_tags replaced, kept as the oracle: the rewrite must
-# strip exactly what it stripped, only without rescanning every newline run.
+# The pattern _strip_brain_tags replaced, kept as the oracle for everything but
+# line breaks: it glued the text around a tag line together.
 _OLD_BRAIN_TAG_RE = re.compile(r'\n*#brain/[\w-]+\n?')
+
+
+def _without_breaks(text):
+    return text.replace("\n", "")
+
 
 _TAG_CASES = [
     "Old content\n\n#brain/stammhirn\n",
@@ -201,7 +206,17 @@ _TAG_CASES = [
 
 @pytest.mark.parametrize("text", _TAG_CASES)
 def test_strip_brain_tags_matches_the_old_pattern(text):
-    assert _strip_brain_tags(text) == _OLD_BRAIN_TAG_RE.sub("", text)
+    assert _without_breaks(_strip_brain_tags(text)) == _without_breaks(_OLD_BRAIN_TAG_RE.sub("", text))
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Body\n\n#brain/x\n## Update\n", "Body\n\n## Update\n"),
+    ("a\n#brain/x\n#brain/y\nb", "a\n\nb"),
+    ("a #brain/x b", "a  b"),
+    ("#brain/x\nb", "b"),
+])
+def test_text_around_a_tag_line_stays_apart(text, expected):
+    assert _strip_brain_tags(text) == expected
 
 
 def test_strip_brain_tags_matches_the_old_pattern_on_random_notes():
@@ -210,7 +225,8 @@ def test_strip_brain_tags_matches_the_old_pattern_on_random_notes():
               "word", " ", "#", "brain/"]
     for _ in range(3000):
         text = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 12)))
-        assert _strip_brain_tags(text) == _OLD_BRAIN_TAG_RE.sub("", text), repr(text)
+        assert _without_breaks(_strip_brain_tags(text)) == \
+            _without_breaks(_OLD_BRAIN_TAG_RE.sub("", text)), repr(text)
 
 
 def test_strip_brain_tags_is_linear_in_blank_lines():
